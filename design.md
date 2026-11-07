@@ -7,7 +7,7 @@ and reaches a given quality in less training time than a typical transformer at 
 declared range (section 7). At 860k parameters on bytes it learns enwik8 to 1.645 bits a byte
 with its memory carried and 1.808 in independent 256-byte windows, against a tuned transformer's
 1.895 in those windows; it passes the transformer's final loss at step 780 of 2,500, and a
-compiled training step takes 7.17 ms against the transformer's 7.30. Bits and scaling are
+compiled training step takes 6.98 ms against the transformer's 7.36. Bits and scaling are
 untested. This document holds the measured layer and what training builds in it (section 1), the
 two codes (section 2), the measurements, and the build order. The code is `learn2fly/lobe/`:
 `layer.py` the layer and its comparators (Transformer-XL is `xl256`), `kernels.py` its GPU
@@ -202,7 +202,7 @@ At equal steps:
 
 Reset, in the transformer's own 256-byte windows, the Lobe leads by 0.087-0.091 bits; carried it
 leads by 0.250 at a quarter of Transformer-XL's state, passing the transformer's final loss at
-about step 780: 3.2 times fewer bytes and 3.3 times less compiled time (7.17 against 7.30 ms a
+about step 780: 3.2 times fewer bytes and 3.4 times less compiled time (6.98 against 7.36 ms a
 step). Within a window the transformer gains nothing past 64 bytes (positions 128-256: 1.859);
 the earlier Lobe read 1.769 at every position of a window, carried, so its memory lead was not
 the window's start. Transformer-XL trained on consecutive chunks does worse than the transformer
@@ -290,8 +290,8 @@ the bit front end divides the deep stack's share by the chunk length.
   residual stream overshoot by their count). Faster off the start, equal after: no advantage kept
   in these runs. At large N only budgeted approximations of S will be tested (section 2).
 
-**Wall per multiply-add.** The sparse kernel (stage 3): a compiled step at d 128 is 7.17 ms
-against the transformer's 7.30, so the Lobe reaches the transformer's final loss in 3.3 times less
+**Wall per multiply-add.** The sparse kernel (stage 3): a compiled step at d 128 is 6.98 ms
+against the transformer's 7.36, so the Lobe reaches the transformer's final loss in 3.4 times less
 time. Sparse slow reads may reduce backward work at larger N.
 
 The hypothesis, stated so it can lose: the layer on the bit front end keeps its data efficiency
@@ -420,9 +420,9 @@ works in its place.
    [0, 1].
 2. **Two codes** (measured, section 2): 1.901 at half the private state, 1.871 at equal state.
 3. **Speed** (measured, benchmarks.md): the sparse delta kernel steps k columns of F at a time
-   (0.42 ms a layer, forward and backward, against the chunked solve's 1.76); the text layer's
-   compiled step 7.17 ms against the transformer's 7.30, eager 10.5 against 9.1, and level or
-   faster from d 256 to 512. Next: the slow code's top k and dense (B, T, 4d) tensor, which lead
+   (0.42 ms a layer, forward and backward, against the chunked solve's 1.76); the slow code kept
+   in place by its k-th value; the text layer's compiled step 6.98 ms against the transformer's
+   7.36, eager within 3-7% at d 128 to 1,024. Next: the slow code's top k and dense (B, T, 4d) tensor, which lead
    at d 1,024; product keys for the slow code.
 4. **Bits.** Section 3's front end in bits per byte, with the unit swap.
 5. **Scaling.** Section 7.

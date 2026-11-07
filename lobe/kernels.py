@@ -10,10 +10,11 @@ import triton.language as tl
 
 @triton.jit
 def _top(A, IDX, N: tl.constexpr, K: tl.constexpr, R: tl.constexpr, BN: tl.constexpr,
-         BITS: tl.constexpr):  # fmt: skip
+         BITS: tl.constexpr, THRESHOLD: tl.constexpr):  # fmt: skip
     """The k largest of each of R rows a program: the k-th key found by bisecting the top BITS of
     its 32 bits (float order as int order), ties within that resolution to the lower index; lanes
-    past N rank below every float."""
+    past N rank below every float. THRESHOLD: store each row's k-th key as the float below which
+    nothing is kept, in place of the indices."""
     rows = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
     offs = tl.arange(0, BN)
     m = offs[None, :] < N
@@ -29,6 +30,10 @@ def _top(A, IDX, N: tl.constexpr, K: tl.constexpr, R: tl.constexpr, BN: tl.const
         ok = tl.sum((key >= mid[:, None]).to(tl.int32), 1) >= K
         lo = tl.where(ok, mid, lo)
         hi = tl.where(ok, hi, mid - 1)
+    if THRESHOLD:
+        k32 = (lo << (32 - BITS)).to(tl.int32)
+        tl.store(IDX + rows, tl.where(k32 >= 0, k32, k32 ^ 0x7FFFFFFF).to(tl.float32, bitcast=True))
+        return
     above, eq = key > lo[:, None], key == lo[:, None]
     need = K - tl.sum(above.to(tl.int32), 1)
     keep = above | (eq & (tl.cumsum(eq.to(tl.int32), 1) <= need[:, None]))
@@ -44,7 +49,14 @@ def top(a: torch.Tensor, k: int, bits: int = 32) -> torch.Tensor:
         return a.topk(k, -1).indices
     idx = torch.empty(*a.shape[:-1], k, dtype=torch.int64, device=a.device)
     _top[(rows // 4,)](
-        a.detach().contiguous(), idx, N=N, K=k, R=4, BN=triton.next_power_of_2(N), BITS=bits
+        a.detach().contiguous(),
+        idx,
+        N=N,
+        K=k,
+        R=4,
+        BN=triton.next_power_of_2(N),
+        BITS=bits,
+        THRESHOLD=False,
     )
     return idx
 
@@ -269,6 +281,26 @@ class LScan(torch.autograd.Function):
         g = torch.stack(gs[::-1], 1)
         xp = torch.cat([x0[:, None], X[:, :-1]], 1)
         return g * xp, g, a[:, 0] * g[:, 0]
+
+
+def kth(a: torch.Tensor, k: int, bits: int = 32) -> torch.Tensor:
+    """Each row's k-th largest along the last axis (..., 1), at `bits` of resolution: a >= kth
+    keeps the k largest, and their ties at that resolution."""
+    N, rows = a.shape[-1], a.numel() // a.shape[-1]
+    if not (a.is_cuda and a.dtype == torch.float32 and rows % 4 == 0):
+        return a.topk(k, -1).values[..., -1:]
+    thr = torch.empty(*a.shape[:-1], 1, dtype=torch.float32, device=a.device)
+    _top[(rows // 4,)](
+        a.detach().contiguous(),
+        thr,
+        N=N,
+        K=k,
+        R=4,
+        BN=triton.next_power_of_2(N),
+        BITS=bits,
+        THRESHOLD=True,
+    )
+    return thr
 
 
 def lscan(a, b, x0=None):

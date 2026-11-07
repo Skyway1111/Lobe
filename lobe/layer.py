@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from learn2fly.lobe.kernels import lscan, qmul, scan, sparse_delta, top
+from learn2fly.lobe.kernels import kth, lscan, qmul, scan, sparse_delta, top
 
 
 def full(t: torch.Tensor) -> torch.Tensor:
@@ -147,8 +147,14 @@ class Lobe(nn.Module):
         xin = torch.cat([x0.new_zeros(B, lag, d) if tail is None else tail, x0], 1)
         x = x0 if self.conv is None else x0 + self.conv(xin.transpose(1, 2)).transpose(1, 2)
         fast_raw = self.W_f is not None or not self.hash  # the slow code stands alone
-        if self.k >= self.N and self.raw and fast_raw:  # a dense rectified slow code
-            ci, c = None, F.relu(self.W_e(x))
+        if self.raw and fast_raw:  # rectified, its k largest kept in place: no indices needed
+            a = full(self.W_e(x))
+            c = (
+                F.relu(a)
+                if self.k >= self.N
+                else torch.where(a >= kth(a, self.k, self.bits), F.relu(a), 0.0)
+            )
+            ci = None
         else:
             ci = code(self.W_e(x), self.k, not (self.raw and fast_raw), bits=self.bits)
             c = dense(*ci, self.N)
