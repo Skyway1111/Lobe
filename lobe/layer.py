@@ -6,13 +6,14 @@ last call's, so consecutive chunks match one call over their concatenation.
 
 from __future__ import annotations
 
+import itertools
 import math
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from learn2fly.lobe.kernels import qmul, scan, top
+from learn2fly.lobe.kernels import lscan, qmul, scan, sparse_delta, top
 
 
 def full(t: torch.Tensor) -> torch.Tensor:
@@ -20,12 +21,13 @@ def full(t: torch.Tensor) -> torch.Tensor:
     return t.float() if t.dtype in (torch.bfloat16, torch.float16) else t
 
 
-def code(a: torch.Tensor, k: int):
-    """Kenyon cells: the top k of a, rectified, L2-normalized, as (indices, values), each (..., k)."""
+def code(a: torch.Tensor, k: int, norm: bool = True, bits: int = 32):
+    """Kenyon cells: the top k of a, rectified, L2-normalized unless not norm, as (indices,
+    values), each (..., k). bits: the selection's resolution (`top`)."""
     a = full(a)  # selection and values in fp32 under autocast
-    idx = top(a, k)
+    idx = top(a, k, bits)
     v = F.relu(a.gather(-1, idx))
-    return idx, v / (v.norm(dim=-1, keepdim=True) + 1e-6)
+    return idx, v / (v.norm(dim=-1, keepdim=True) + 1e-6) if norm else v
 
 
 def dense(idx, v, N):
@@ -36,28 +38,37 @@ class Lobe(nn.Module):
     """design.md section 1. N, k: the code. fast_N, fast_k: the compartments' own code (section
     2); without them the compartments share the slow code. dv: the width of the values the
     compartments store (F is dv x N). conv: the causal convolution's width, 0 for none. beta_max 2
-    gives the compartments' transitions negative eigenvalues."""
+    gives the compartments' transitions negative eigenvalues. raw: the slow code unnormalized (two
+    codes). latch: a gated integrator beside the compartments. hash False: no fast compartment
+    (the latch alone). exact: quaternion rings snap to 2I. bits: the codes' selection resolution."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
-                 conv=4):  # fmt: skip
+                 conv=4, raw=False, latch=False, hash=True, exact=False, bits=32):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
         self.k = k or max(1, self.N // 16)
         self.fast_k = fast_k or (max(1, fast_N // 16) if fast_N else self.k)
         self.modes, self.usage, self.rings, self.beta_max = tuple(modes), usage, rings, beta_max
-        self.quats = quats
+        self.quats, self.raw, self.latch, self.hash, self.bits = quats, raw, latch, hash, bits
         self.ln = nn.LayerNorm(d)
         self.cw, dv = conv, dv or d
         self.conv = nn.Conv1d(d, d, conv, groups=d) if conv > 1 else None  # fed the last cw-1 first
         self.W_e = nn.Linear(d, self.N)
         self.slow = nn.Linear(self.N, d, bias=False)
-        self.W_f = nn.Linear(d, fast_N) if fast_N else None
+        self.W_f = nn.Linear(d, fast_N) if fast_N and hash else None
+        if latch:  # s_t = (1 - g_t) s_{t-1} + g_t u_t of the first compartment's values, a gate
+            # per value; read through a scalar gate, so it can be left unread
+            self.W_g, self.W_o = nn.Linear(d, dv), nn.Linear(d, 1)
+            with torch.no_grad():  # time constants log-uniform over 1 to 256 steps at the start
+                gate = torch.logspace(0, -math.log10(256), dv)
+                self.W_g.bias.copy_(torch.logit(gate.clamp(1e-4, 1 - 1e-4)))
         self.W_q = nn.Linear(d, fast_N or self.N) if "recall" in self.modes else None
         self.W_u = nn.ModuleDict({m: nn.Linear(d, dv, bias=False) for m in self.modes})
-        self.W_b = nn.ModuleDict({m: nn.Linear(d, 1) for m in self.modes})
+        self.W_b = nn.ModuleDict({m: nn.Linear(d, 1) for m in self.modes} if hash else {})
         self.W_m = nn.ModuleDict({m: nn.Linear(dv, d, bias=False) for m in self.modes})
+        self.exact = exact  # quaternion rings snap to the binary icosahedral group
         if rings:
             self.W_th = nn.Linear(d, rings)
             self.W_p = nn.Linear(2 * rings, d, bias=False)
@@ -75,14 +86,19 @@ class Lobe(nn.Module):
                 if "recall" in self.modes:
                     self.W_m["recall"].weight.mul_(0.01)
 
-    def compartment(self, mode, f, c, q, x, st):
+    def compartment(self, mode, f, q, N, x, st):  # noqa: PLR0913
         """One fast compartment over the sequence: delta_t = beta_t (u_t - F_{t-1} key_t),
-        F_t = F_{t-1} + delta_t khat_t^T, solved a chunk at a time (`chunked`). f: the code as (indices, values), c the same dense. Per-unit arithmetic runs on the k
-        active values, matmuls on the dense scatter. st: (F (B, d, N), use counts (B, N), last
-        code) or () or None, as in forward."""
-        (fi, fv), (B, T, N) = f, c.shape
+        F_t = F_{t-1} + delta_t khat_t^T, read F_t q_t. f, q: the code and recall's query as
+        (indices, values), each (B, T, k), over N units. On the GPU with uniform keys the sparse
+        kernel steps through the sequence touching k columns of F a step (`sparse_delta`);
+        otherwise a chunk is solved at once (`chunked`). st: (F (B, N, dv), use counts (B, N) or
+        None, last code) or () or None, as in forward. Returns the reads, u and the new state."""
+        u = self.W_u[mode](x)
+        if not self.hash:  # the latch alone
+            return u.new_zeros(()), u, None if st is None else ()
+        (fi, fv), (B, T) = f, f[0].shape[:2]
         if mode == "recall":
-            (ki, kv), key, read = f, c, q
+            (ki, kv), (ri, rv) = f, q
         else:
             pi, pv = (
                 st[2]
@@ -90,21 +106,35 @@ class Lobe(nn.Module):
                 else (fi.new_zeros(B, 1, fi.shape[-1]), fv.new_zeros(B, 1, fv.shape[-1]))
             )
             ki, kv = torch.cat([pi, fi[:, :-1]], 1), torch.cat([pv, fv[:, :-1]], 1)
-            key, read = dense(ki, kv, N), c
-        n0 = st[1] if st else c.new_zeros(B, N)
-        with torch.no_grad():  # use counts so far, this step's included, at each active unit
-            cum = c.new_zeros(B, T, N).scatter_(-1, ki, (kv > 0).to(c.dtype)).cumsum(1)
-            n = n0.gather(1, ki.flatten(1)).view_as(kv) + 1 + cum.gather(-1, ki)
-        kw = kv / n if self.usage else kv
-        khat = dense(
-            ki, kw / (kv * kw).sum(-1, keepdim=True).clamp_min(torch.finfo(kw.dtype).tiny), N
-        )
-        u = self.W_u[mode](x)
-        beta = self.beta_max * torch.sigmoid(self.W_b[mode](x))
-        R, Fm = chunked(key, khat, read, u, beta, st[0] if st else None, self.chunk, st is not None,
-                        shifted=mode == "predict")  # fmt: skip
-        new = None if st is None else (Fm, n0 + cum[:, -1], (fi[:, -1:], fv[:, -1:]))
-        return self.W_m[mode](R), new
+            ri, rv = f
+        beta = full(self.beta_max * torch.sigmoid(self.W_b[mode](x)))
+        F0 = st[0] if st else None
+        n0 = st[1] if st else None
+        if not self.usage and fv.is_cuda and fv.dtype == torch.float32:
+            if F0 is None:
+                F0 = fv.new_zeros(B, N, u.shape[-1])
+            R, Fm = sparse_delta(ki, kv, ri, rv, full(u), beta, F0, shift=mode == "predict")
+        else:
+            key, read = dense(ki, kv, N), dense(ri, rv, N)
+            if self.usage:  # use counts so far, this step's included, at each active unit
+                n0 = key.new_zeros(B, N) if n0 is None else n0
+                with torch.no_grad():
+                    cum = key.new_zeros(B, T, N).scatter_(-1, ki, (kv > 0).to(key.dtype)).cumsum(1)
+                    n = n0.gather(1, ki.flatten(1)).view_as(kv) + 1 + cum.gather(-1, ki)
+                kw = kv / n
+                khat = dense(
+                    ki,
+                    kw / (kv * kw).sum(-1, keepdim=True).clamp_min(torch.finfo(kw.dtype).tiny),
+                    N,
+                )
+                n0 = n0 + cum[:, -1]
+            else:  # the key is L2-normalized, so khat = key / (key . key) is the key
+                khat = key
+            R, Fm = chunked(key, khat, read, u, beta, None if F0 is None else F0.transpose(1, 2),
+                            self.chunk, st is not None, shifted=mode == "predict")  # fmt: skip
+            Fm = None if Fm is None else Fm.transpose(1, 2)
+        new = None if st is None else (Fm, n0, (fi[:, -1:], fv[:, -1:]))
+        return R, u, new
 
     def forward(self, h, state=None):
         """state: one entry a compartment, then (the convolution's last inputs, ring phases,
@@ -116,20 +146,31 @@ class Lobe(nn.Module):
         lag = max(self.cw - 1, 0)
         xin = torch.cat([x0.new_zeros(B, lag, d) if tail is None else tail, x0], 1)
         x = x0 if self.conv is None else x0 + self.conv(xin.transpose(1, 2)).transpose(1, 2)
-        ci = code(self.W_e(x), self.k)
-        c = dense(*ci, self.N)
+        fast_raw = self.W_f is not None or not self.hash  # the slow code stands alone
+        if self.k >= self.N and self.raw and fast_raw:  # a dense rectified slow code
+            ci, c = None, F.relu(self.W_e(x))
+        else:
+            ci = code(self.W_e(x), self.k, not (self.raw and fast_raw), bits=self.bits)
+            c = dense(*ci, self.N)
         out = self.slow(c)
-        if nm:
-            f = ci if self.W_f is None else code(self.W_f(x), self.fast_k)
-            cf = c if self.W_f is None else dense(*f, self.W_f.out_features)
-            q = None if self.W_q is None else dense(*code(self.W_q(x), self.fast_k), cf.shape[-1])
-        news = []
+        f = q = Nf = None
+        if nm and self.hash:
+            f = ci if self.W_f is None else code(self.W_f(x), self.fast_k, bits=self.bits)
+            Nf = self.N if self.W_f is None else self.W_f.out_features
+            q = None if self.W_q is None else code(self.W_q(x), self.fast_k)
+        news, latch = [], None
         for i, mode in enumerate(self.modes):
-            r, nw = self.compartment(
-                mode, f, cf, q, x, None if state is None else (state[i] if state else ())
+            R, u, nw = self.compartment(
+                mode, f, q, Nf, x, None if state is None else (state[i] if state else ())
             )
-            out = out + r
+            if self.latch and i == 0:
+                g, u = torch.sigmoid(full(self.W_g(x))), full(u)
+                sl = lscan(1 - g, g * u, state[nm + 1] if state else None)
+                R, latch = R + torch.sigmoid(full(self.W_o(x))) * sl, sl[:, -1]
+            out = out + self.W_m[mode](R)
             news.append(nw)
+        if latch is not None:
+            news.append(latch)
         phi_last = 0.0
         x0 = full(x0)  # turns in fp32: a bf16 turn's rounding compounds over every step
         if self.rings:  # pure rotations, one phase a ring, selected by this step's own input
@@ -142,15 +183,19 @@ class Lobe(nn.Module):
             with torch.autocast("cuda", enabled=False):
                 w = self.W_om(x0).view(B, T, self.quats, 3)
             a = w.norm(dim=-1, keepdim=True)
-            q = scan(torch.cat([a.cos(), w * torch.sinc(a / math.pi)], -1))
+            r = torch.cat([a.cos(), w * torch.sinc(a / math.pi)], -1)
+            if self.exact:  # the nearest of 2I's 120 (straight-through): products stay in the group
+                g = _2I.to(r)
+                r = r + (g[(r @ g.T).argmax(-1)] - r).detach()
+            q = scan(r)
             if q0 is not None:
                 q = qmul(q0, q)
             q_last = q[:, -1:]
             out = out + self.W_r(rotation(q).flatten(2))
-        return h + out, None if state is None else (
-            *news,
-            (xin[:, xin.shape[1] - lag :], phi_last, q_last),
-        )
+        tail_state = (xin[:, xin.shape[1] - lag :], phi_last, q_last)
+        if state is None:
+            return h + out, None
+        return h + out, (*news[:nm], tail_state, *news[nm:])
 
 
 @torch.autocast("cuda", enabled=False)
@@ -204,6 +249,34 @@ for _e, _terms in enumerate(_TERMS):
     for _i, _j, _c in _terms:
         _ROT[_i, _j, _e] = _c
 _ROT = _ROT.view(16, 9)
+
+
+def _icosians():
+    """The binary icosahedral group 2I: 120 unit quaternions (w, x, y, z)."""
+    phi = (1 + 5**0.5) / 2
+    els = set()
+    for i in range(4):
+        for sg in (1, -1):
+            v = [0.0] * 4
+            v[i] = float(sg)
+            els.add(tuple(v))
+    for signs in itertools.product((0.5, -0.5), repeat=4):
+        els.add(signs)
+    base = (0.0, 0.5, 0.5 / phi, 0.5 * phi)
+    for perm in itertools.permutations(range(4)):
+        inv = sum(perm[a] > perm[b] for a in range(4) for b in range(a + 1, 4))
+        if inv % 2:
+            continue
+        for signs in itertools.product((1, -1), repeat=3):
+            v = [0.0] * 4
+            v[perm[0]] = 0.0
+            for pos, val, sg in zip(perm[1:], base[1:], signs, strict=True):
+                v[pos] = val * sg
+            els.add(tuple(v))
+    return torch.tensor(sorted(els))
+
+
+_2I = _icosians()
 
 
 def rotation(q):
@@ -269,11 +342,13 @@ class Net(nn.Module):
     """inp: vocabulary size (tokens) or feature width (vectors); out: logits a step. bidir: odd
     layers scan backward; last: the head reads the final step only."""
 
-    def __init__(self, kind, inp, out, d=128, layers=4, tokens=True, bidir=False, last=False, **kw):
+    def __init__(self, kind, inp, out, d=128, layers=4, tokens=True, bidir=False, last=False,
+                 hash_from=0, **kw):  # fmt: skip
         super().__init__()
         self.bidir, self.last = bidir, last
         self.embed = nn.Embedding(inp, d) if tokens else nn.Linear(inp, d)
-        self.layers = nn.ModuleList([KINDS[kind](d, **kw) for _ in range(layers)])
+        self.layers = nn.ModuleList([KINDS[kind](d, **kw, **({"hash": False} if i < hash_from else {}))
+                                     for i in range(layers)])  # fmt: skip
         self.ln, self.head = nn.LayerNorm(d), nn.Linear(d, out)
 
     def forward(self, x, states=None):

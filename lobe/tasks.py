@@ -46,11 +46,25 @@ FLAGS = {
     "quat": {"rings": 8, "quats": 8},
     "q8": {"quats": 8},
     "r8": {"rings": 8},
+    "raw": {"raw": True},
+    "latch": {"latch": True},
+    "bidir": {"bidir": True},
+    "nohash": {"hash": False},
+    "kall": {"k": 1 << 20},
+    "b16": {"bits": 16},
+    "h2": {"hash_from": 2},
+    "h3": {"hash_from": 3},
+    "h1": {"hash_from": 1},
+    "mean": {"mean": True},
 }
-FLAGS |= {f"n{n}": {"N": n} for n in (320, 1024, 2048, 4096)}  # the slow code's width
-FLAGS |= {f"f{n}": {"fast_N": n} for n in (128, 256, 512)}  # the compartments' own code (two codes)
+FLAGS |= {
+    f"n{n}": {"N": n} for n in (128, 160, 192, 224, 320, 384, 448, 512, 576, 1024, 2048, 4096)
+}  # the slow code's width
+FLAGS |= {
+    f"f{n}": {"fast_N": n} for n in (128, 256, 512, 1024, 2048, 4096)
+}  # the compartments' own code (two codes)
 FLAGS |= {f"dv{n}": {"dv": n} for n in (16, 32, 64)}  # the width of the stored values
-FLAGS |= {f"k{n}": {"k": n} for n in (8, 16)} | {f"fk{n}": {"fast_k": n} for n in (4, 8)}
+FLAGS |= {f"k{n}": {"k": n} for n in (8, 16)} | {f"fk{n}": {"fast_k": n} for n in (2, 4, 8)}
 FLAGS |= {f"r{n}": {"rings": n} for n in (0, 4)} | {f"c{n}": {"conv": n} for n in (0, 2, 8)}
 EVAL = (100, 250, 500, 1000, 1500, 2000)
 
@@ -88,9 +102,22 @@ def corpus(name):
     return ids[:cut].to(DEV), ids[cut:].to(DEV), len(vocab)
 
 
-def text(names, data="shakespeare", steps=2500, T=256, batch=64, d=128, layers=4, seed=0, lr=2e-3):
-    """Each learner on the same draws; a carried one trains on 8 consecutive chunks a stream and
-    is validated as 16 contiguous streams with its state kept."""
+def text(
+    names,
+    data="shakespeare",
+    steps=2500,
+    T=256,
+    batch=64,
+    d=128,
+    layers=4,
+    seed=0,
+    lr=2e-3,
+    chunks=8,
+    jump=0.0,
+):
+    """Each learner on the same draws; a carried one trains on `chunks` consecutive chunks a stream
+    and is validated as 16 contiguous streams with its state kept. jump: the chance a stream moves
+    to a random place at a chunk's start, its state kept, so a context switch is seen in training."""
     tr, va, V = corpus(data)
     for name in names:
         kind, kw, carry = variant(name)
@@ -102,10 +129,14 @@ def text(names, data="shakespeare", steps=2500, T=256, batch=64, d=128, layers=4
         for s in range(steps):
             cosine(opt, s, steps, lr)
             if chunk == 0:
-                i = torch.randint(0, len(tr) - 8 * T - 1, (batch,), device=DEV, generator=g)
+                i = torch.randint(0, len(tr) - chunks * T - 1, (batch,), device=DEV, generator=g)
                 states = [()] * layers if carry else None
+            elif jump:
+                hop = torch.rand(batch, device=DEV, generator=g) < jump
+                new = torch.randint(0, len(tr) - chunks * T - 1, (batch,), device=DEV, generator=g)
+                i = torch.where(hop, new, i)
             x = tr[(i + chunk * T)[:, None] + torch.arange(T + 1, device=DEV)]
-            chunk = (chunk + 1) % 8 if carry else 0
+            chunk = (chunk + 1) % chunks if carry else 0
             with amp():
                 o, new = net(x[:, :-1], states)
                 loss = F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten())
@@ -132,7 +163,8 @@ def text(names, data="shakespeare", steps=2500, T=256, batch=64, d=128, layers=4
             line += f", carried {contiguous(net, va, T):.3f}"
         print(f"{line} bits a byte, {wall / 60:.1f} min; at steps "
               + ", ".join(f"{a} {b:.3f}" for a, b in curve), flush=True)  # fmt: skip
-        tag = ("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if seed == 0 else f"-seed{seed}")
+        tag = (("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if seed == 0 else f"-seed{seed}")
+               + ("" if chunks == 8 else f"-ch{chunks}") + ("" if not jump else f"-jump{jump:g}"))  # fmt: skip
         torch.save(net.state_dict(), DATA / f"{data}-{name}{tag}.pt")
 
 
@@ -168,13 +200,17 @@ def contiguous(net, va, T, streams=16):
 
 
 @torch.no_grad()
-def persist(names, data="shakespeare", gap=4, T=256, pairs=64, seed=0, d=128, layers=4):
+def persist(
+    names, data="shakespeare", gap=4, T=256, pairs=64, seed=0, d=128, layers=4, lr=2e-3, jump=0.0
+):
     """Learning after training: a validation passage, `gap` others, the passage again, read with
-    every state carried (no gradient), against the same stream reset every chunk."""
+    every state carried (no gradient), against the same stream reset every chunk. Loads the
+    model `text` saved at learning rate `lr`."""
     _, va, V = corpus(data)
     kind, kw, _ = variant(names[0])
     net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
-    net.load_state_dict(torch.load(DATA / f"{data}-{names[0]}.pt"))
+    tag = ("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if not jump else f"-jump{jump:g}")
+    net.load_state_dict(torch.load(DATA / f"{data}-{names[0]}{tag}.pt"))
     net.eval()
     g = torch.Generator().manual_seed(seed)
     n = (len(va) - 1) // (T + 1)
@@ -213,7 +249,8 @@ def mnist(names, epochs=3, d=64, layers=4, seed=0):
     yte = torch.tensor(load("t10k-labels-idx1-ubyte.gz", 8), dtype=torch.long, device=DEV)
     for name in names:
         kind, kw, _ = variant(name)
-        kw |= {"causal": False} if kind == "transformer" else {"last": True}
+        mean = kw.pop("mean", False)
+        kw |= {"causal": False} if kind == "transformer" else ({} if mean else {"last": True})
         torch.manual_seed(seed)
         net = Net(kind, 16, 10, d=d, layers=layers, tokens=False, **kw).to(DEV)
         opt = torch.optim.AdamW(net.parameters(), 2e-3, weight_decay=0.05)
@@ -221,7 +258,7 @@ def mnist(names, epochs=3, d=64, layers=4, seed=0):
 
         def logits(x):
             o = net(x)[0]
-            return o[:, -1] if kind == "lobe" else o.mean(1)
+            return o[:, -1] if kind == "lobe" and not mean else o.mean(1)
 
         for _ in range(epochs):
             for i in torch.randperm(len(ptr), device=DEV).split(128)[:-1]:
@@ -236,7 +273,7 @@ def mnist(names, epochs=3, d=64, layers=4, seed=0):
             acc = torch.cat(
                 [logits(pte[j : j + 1000]).argmax(-1) for j in range(0, len(pte), 1000)]
             )
-        print(f"mnist {name:14s} {params(net):7d} params: test accuracy "
+        print(f"mnist {name:14s} seed {seed} {params(net):7d} params: test accuracy "
               f"{(acc == yte).float().mean().item():.4f}, {(time.time() - t0) / 60:.1f} min")  # fmt: skip
 
 
@@ -310,13 +347,16 @@ def agent(names, env="maze", envs=256, d=64, layers=2, seed=0):
             acts = torch.zeros(envs, T, dtype=torch.long, device=DEV)
             rew, live = torch.zeros(envs, T, device=DEV), torch.zeros(envs, T, device=DEV)
             prev = torch.zeros(envs, n_act + 1, device=DEV)
+            states = [()] * layers if kind == "lobe" else None  # the Lobe steps on its state
             with torch.no_grad():
                 for t in range(T):
                     obs[:, t] = torch.cat([e.obs(), prev], 1)
                     live[:, t] = e.alive.float()
-                    a = torch.distributions.Categorical(
-                        logits=net(obs[:, : t + 1])[0][:, -1, :n_act]
-                    ).sample()
+                    if states is None:
+                        o = net(obs[:, : t + 1])[0]
+                    else:
+                        o, states = net(obs[:, t : t + 1], states)
+                    a = torch.distributions.Categorical(logits=o[:, -1, :n_act]).sample()
                     acts[:, t], rew[:, t] = a, e.step(a)
                     prev = torch.cat([F.one_hot(a, n_act).float(), rew[:, t, None]], 1)
                     if not e.alive.any():
@@ -340,7 +380,7 @@ def agent(names, env="maze", envs=256, d=64, layers=2, seed=0):
                 print(
                     f"  {name}: projected {(time.time() - t0) / 5 * iters / 60:.1f} min", flush=True
                 )
-        print(f"{env} {name:14s} {params(net):6d} params: return over the last 20 iterations "
+        print(f"{env} {name:14s} seed {seed} {params(net):6d} params: return over the last 20 iterations "
               f"{np.mean(curve[-20:]):.2f}, {(time.time() - t0) / 60:.1f} min")  # fmt: skip
 
 
@@ -354,13 +394,24 @@ if __name__ == "__main__":
     p.add_argument("--amp", action="store_true", help="bf16 autocast")
     p.add_argument("--lr", type=float, default=2e-3)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--chunks", type=int, default=8, help="consecutive chunks a carried stream")
+    p.add_argument("--jump", type=float, default=0.0, help="chance a stream jumps at a chunk")
     a = p.parse_args()
     AMP = a.amp
     if a.task == "text":
-        text(a.names, a.data, T=a.T, batch=a.batch, lr=a.lr, seed=a.seed)
+        text(
+            a.names,
+            a.data,
+            T=a.T,
+            batch=a.batch,
+            lr=a.lr,
+            seed=a.seed,
+            chunks=a.chunks,
+            jump=a.jump,
+        )
     elif a.task == "persist":
-        persist(a.names, a.data)
+        persist(a.names, a.data, lr=a.lr, jump=a.jump)
     elif a.task == "mnist":
-        mnist(a.names)
+        mnist(a.names, seed=a.seed)
     else:
-        agent(a.names, a.task)
+        agent(a.names, a.task, seed=a.seed)
