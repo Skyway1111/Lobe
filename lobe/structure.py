@@ -48,6 +48,8 @@ LEARNERS = {
     "lobe-nofast": {"modes": ()},
     "lobe-uniform": {"usage": False},
     "lobe-beta2-uniform": {"beta_max": 2.0, "usage": False},
+    "lobe-quat": {"rings": 8, "quats": 8},
+    "lobe-quat-nofast": {"rings": 8, "quats": 8, "modes": ()},
     "transformer": None,
     "transformer-d80": None,
 }  # d80: more parameters than the Lobe's

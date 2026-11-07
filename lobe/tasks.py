@@ -36,6 +36,9 @@ FLAGS = {
     "uniform": {"usage": False},
     "loud": {"quiet": False},
     "beta2": {"beta_max": 2.0},
+    "quat": {"rings": 8, "quats": 8},
+    "q8": {"quats": 8},
+    "r8": {"rings": 8},
 }
 FLAGS |= {f"n{n}": {"N": n} for n in (320, 1024, 2048, 4096)}  # the slow code's width
 FLAGS |= {f"f{n}": {"fast_N": n} for n in (128, 256, 512)}  # the compartments' own code (two codes)

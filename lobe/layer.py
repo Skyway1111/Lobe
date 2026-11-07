@@ -10,41 +10,9 @@ import math
 
 import torch
 import torch.nn.functional as F
-import triton
-import triton.language as tl
 from torch import nn
 
-
-@triton.jit
-def _top(A, IDX, N: tl.constexpr, K: tl.constexpr, R: tl.constexpr):
-    """The k largest of each of R rows a program: the k-th key found by bisecting its 32 bits
-    (float order as int order), ties to the lower index."""
-    rows = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
-    offs = tl.arange(0, N)
-    bits = tl.load(A + rows[:, None] * N + offs[None, :]).to(tl.int32, bitcast=True)
-    key = tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF).to(tl.int64)
-    lo = tl.full((R,), -2147483648, tl.int64)
-    hi = tl.full((R,), 2147483647, tl.int64)
-    for _ in range(32):  # count(key >= lo) >= K > count(key > hi)
-        mid = (lo + hi + 1) >> 1
-        ok = tl.sum((key >= mid[:, None]).to(tl.int32), 1) >= K
-        lo = tl.where(ok, mid, lo)
-        hi = tl.where(ok, hi, mid - 1)
-    above, eq = key > lo[:, None], key == lo[:, None]
-    need = K - tl.sum(above.to(tl.int32), 1)
-    keep = above | (eq & (tl.cumsum(eq.to(tl.int32), 1) <= need[:, None]))
-    pos = tl.cumsum(keep.to(tl.int32), 1) - 1
-    tl.store(IDX + rows[:, None] * K + pos, offs[None, :] + 0 * pos, mask=keep)
-
-
-def top(a: torch.Tensor, k: int) -> torch.Tensor:
-    """Indices of the k largest along the last axis, in no order; 4x torch.topk's speed."""
-    N, rows = a.shape[-1], a.numel() // a.shape[-1]
-    if not (a.is_cuda and a.dtype == torch.float32 and N & (N - 1) == 0 and rows % 4 == 0):
-        return a.topk(k, -1).indices
-    idx = torch.empty(*a.shape[:-1], k, dtype=torch.int64, device=a.device)
-    _top[(rows // 4,)](a.detach().contiguous(), idx, N=N, K=k, R=4)
-    return idx
+from learn2fly.lobe.kernels import qmul, scan, top
 
 
 def code(a: torch.Tensor, k: int):
@@ -64,13 +32,14 @@ class Lobe(nn.Module):
     transitions negative eigenvalues."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
-                 usage=True, rings=16, quiet=True, beta_max=1.0, chunk=256):  # fmt: skip
+                 usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
         self.k = k or max(1, self.N // 16)
         self.fast_k = fast_k or (max(1, fast_N // 16) if fast_N else self.k)
         self.modes, self.usage, self.rings, self.beta_max = tuple(modes), usage, rings, beta_max
+        self.quats = quats
         self.ln = nn.LayerNorm(d)
         self.conv = nn.Conv1d(d, d, 4, groups=d)  # causal width 4: fed the last 3 inputs first
         self.W_e = nn.Linear(d, self.N)
@@ -83,10 +52,17 @@ class Lobe(nn.Module):
         if rings:
             self.W_th = nn.Linear(d, rings)
             self.W_p = nn.Linear(2 * rings, d, bias=False)
+        if quats:
+            self.W_om = nn.Linear(d, 3 * quats)
+            self.W_r = nn.Linear(9 * quats, d, bias=False)
         if quiet:  # rings and recall start nearly unread: they add noise only where reading pays
             with torch.no_grad():
                 if rings:
                     self.W_p.weight.mul_(0.01)
+                if quats:
+                    self.W_r.weight.mul_(0.01)
+                    self.W_om.weight.mul_(0.01)  # turns start near the identity
+                    self.W_om.bias.mul_(0.01)
                 if "recall" in self.modes:
                     self.W_m["recall"].weight.mul_(0.01)
 
@@ -124,7 +100,7 @@ class Lobe(nn.Module):
     def forward(self, h, state=None):
         """state: one entry a compartment, then (the convolution's last 3 inputs, ring phases)."""
         nm = len(self.modes)
-        tail, phi0 = state[nm] if state else (None, 0.0)
+        tail, phi0, q0 = state[nm] if state else (None, 0.0, None)
         x0 = self.ln(h)
         B, T, d = h.shape
         xin = torch.cat([x0.new_zeros(B, 3, d) if tail is None else tail, x0], 1)
@@ -148,7 +124,16 @@ class Lobe(nn.Module):
             phi = torch.cumsum(self.W_th(x0), 1) + phi0
             phi_last = torch.remainder(phi[:, -1:], 2 * math.pi)
             out = out + self.W_p(torch.cat([phi.cos(), phi.sin()], -1))
-        return h + out, None if state is None else (*news, (xin[:, -3:], phi_last))
+        q_last = None
+        if self.quats:  # quaternion rings: q_t = q_{t-1} exp(w_t), non-commuting turns
+            w = self.W_om(x0).view(B, T, self.quats, 3)
+            a = w.norm(dim=-1, keepdim=True)
+            q = scan(torch.cat([a.cos(), w * torch.sinc(a / math.pi)], -1))
+            if q0 is not None:
+                q = qmul(q0, q)
+            q_last = q[:, -1:]
+            out = out + self.W_r(rotation(q).flatten(2))
+        return h + out, None if state is None else (*news, (xin[:, -3:], phi_last, q_last))
 
 
 def chunked(key, khat, read, u, beta, F0, C, carry, shifted=False):
@@ -190,6 +175,22 @@ def chunked(key, khat, read, u, beta, F0, C, carry, shifted=False):
         if carry or c < n - 1:
             Fm = (0 if Fm is None else Fm) + delta.transpose(1, 2) @ Kh[:, c]
     return torch.cat(Rs, 1)[:, :T], Fm
+
+
+_ROT = torch.zeros(4, 4, 9)  # entries of the rotation less the identity, quadratic in (w, x, y, z)
+_TERMS = (((2, 2, -1), (3, 3, -1)), ((1, 2, 1), (0, 3, -1)), ((1, 3, 1), (0, 2, 1)),
+          ((1, 2, 1), (0, 3, 1)), ((1, 1, -1), (3, 3, -1)), ((2, 3, 1), (0, 1, -1)),
+          ((1, 3, 1), (0, 2, -1)), ((2, 3, 1), (0, 1, 1)), ((1, 1, -1), (2, 2, -1)))  # fmt: skip
+for _e, _terms in enumerate(_TERMS):
+    for _i, _j, _c in _terms:
+        _ROT[_i, _j, _e] = _c
+_ROT = _ROT.view(16, 9)
+
+
+def rotation(q):
+    """The rotation a unit quaternion applies, its 9 entries less the identity, halved: the same for
+    q and -q, so the read sees the rotation, not the double cover's sign."""
+    return (q[..., :, None] * q[..., None, :]).flatten(-2) @ _ROT.to(q)
 
 
 def rope(x, start=0):

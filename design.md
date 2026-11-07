@@ -48,7 +48,9 @@ convolution:
 - **Slow compartment.** Learned by backprop; the covariance-preconditioned update tested in
   section 6 is the alternative.
 - **Rings.** Pure rotations with no decay: they count, keep position, integrate paths, and run
-  as a cumulative sum in parallel. A float phase is exact only to its precision; exact counts at
+  as a cumulative sum in parallel. Quaternion rings (`quats`) are unit quaternions the input
+  turns, q_t = q_{t-1} exp(W x_t), a prefix product (`kernels.scan`), read through the rotation
+  they apply: non-commuting, they track permutations (section 8). A float phase is exact only to its precision; exact counts at
   any length need integer state mod q (stage 8).
 - **Silent start.** Ring and recall readouts start at 1% of the default initialization, so they
   add noise only once reading them pays. Rings read at full scale from the start cost 0.28 bits a
@@ -69,6 +71,7 @@ convolution:
 | beta, u | the dopamine neuron's teaching signal | when and what to write; the reward as input makes it a reward teacher |
 | Usage-divided write key | consolidated synapses that resist change | what is shared moves least (tested) |
 | Rings | EPG ring, PEN rotation, PFN and hDelta | counts, positions, paths, frames |
+| Quaternion rings | none claimed | non-commuting state: permutations, orientations |
 | Bit path, boundaries (section 3) | receptor adaptation: the periphery transmits change | compute where the stream is not yet predicted |
 
 ## 2. The proposed layer: two codes
@@ -292,13 +295,15 @@ nearest-neighbour vote answers held-out pairs of bit-local maps (0.88): neither 
 **Tracking**: the running parity, sum mod 5 and product in S3 (non-abelian), each step
 predicted, trained at length 64; every Lobe is exact at 64 on parity and mod 5.
 
-| model | parity 256 | 1,024 | mod 5, 256 | 1,024 | S3, 64 | 256 |
-|---|---|---|---|---|---|---|
-| transformer | 0.51 | 0.50 | 0.36-0.39 | 0.24-0.25 | 0.22 | 0.18-0.19 |
-| Lobe | 0.55-1.00 | 0.53-0.77 | 0.90-1.00 | 0.37-1.00 | 0.38-1.00 | 0.19-0.67 |
-| beta to 2 | 0.99-1.00 | 0.76-0.93 | 0.68-1.00 | 0.29-0.86 | 0.40-0.42 | 0.19-0.26 |
-| beta to 2, key not usage-divided | 0.96-1.00 | 0.62-0.97 | | | 0.40-1.00 | 0.21-0.53 |
-| without fast compartments | 0.45-0.90 | 0.49-0.53 | 1.00 | 1.00 | 0.29-0.39 | 0.18-0.30 |
+| model | parity 256 | 1,024 | mod 5, 256 | 1,024 | S3, 64 | 256 | 1,024 |
+|---|---|---|---|---|---|---|---|
+| transformer | 0.51 | 0.50 | 0.36-0.39 | 0.24-0.25 | 0.22 | 0.18-0.19 | 0.17 |
+| Lobe | 0.55-1.00 | 0.53-0.77 | 0.90-1.00 | 0.37-1.00 | 0.38-1.00 | 0.19-0.67 | 0.18-0.24 |
+| beta to 2 | 0.99-1.00 | 0.76-0.93 | 0.68-1.00 | 0.29-0.86 | 0.40-0.42 | 0.19-0.26 | 0.17-0.19 |
+| beta to 2, key not usage-divided | 0.96-1.00 | 0.62-0.97 | | | 0.40-1.00 | 0.21-0.53 | 0.17-0.38 |
+| without fast compartments | 0.45-0.90 | 0.49-0.53 | 1.00 | 1.00 | 0.29-0.39 | 0.18-0.30 | 0.17-0.19 |
+| 8 of the 16 rings quaternions | 1.00 | 0.94-1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 0.62-1.00 |
+| the same, without fast compartments | 1.00 | 0.96-0.98 | 1.00 | 0.59-1.00 | 1.00 | 1.00 | 0.92-0.99 |
 
 What this shows. The trained Lobe is not a lookup: it answers held-out combinations as a
 transformer with more parameters does, where lookups answer none. It composes a map written in
@@ -308,10 +313,13 @@ the second reads with the first's answer. Renaming costs 0.02. From two demonstr
 increment at 32 bits on 0.41 of queries, against 0.27-0.33 for the transformers and 0.10 for
 lookup, and half of what the demonstrations determine. Rings count exactly and the fast
 compartments add drift to their counts: mod 5 alone in rings is exact at 16 times the training
-length on every seed. Beta to 2 holds parity to 256 and adds drift to mod 5; S3 is tracked past
-the training length by no variant, and beta to 2 learns it at 64 on 1 of 6 seeds against 2 of 3
-at beta to 1. So the scaled layer keeps beta in [0, 1] and the usage-divided key; counts belong to
-the rings (stage 8).
+length on every seed. Beta to 2 holds parity to 256 and adds drift to mod 5, and learns S3 at 64
+on 1 of 6 seeds against 2 of 3 at beta to 1. Quaternion rings track S3 exactly at 4 times the
+training length on every seed, where the delta rule at any beta with phase rings reaches 0.67 at
+best, and hold parity to 1,024 (0.94-1.00). They cost text: enwik8 carried 2.003 with 8
+quaternion rings added to the 16 (1.902 without; 8 phase rings alone 1.883), so they are a
+domain's choice, as recall is. So the scaled layer keeps beta in [0, 1] and the usage-divided
+key; counts belong to the rings, non-commuting state to the quaternion rings (stage 8).
 
 Relatives. Linear attention is the fast compartment's dense corner: one compartment, dense
 keys, every token written without correction, the state dropped at the window's edge (Schlag
@@ -331,7 +339,7 @@ Each stage says what it should show. A miss is a diagnosis: find what falls shor
 works in its place.
 
 1. **Structure** (measured, section 8): not a lookup; depth composes in context; beta stays in
-   [0, 1]; counts belong to the rings. Next: quaternion rings on S3 (section 10).
+   [0, 1]; counts belong to the rings; quaternion rings track S3.
 2. **Two codes** (measured, section 2): 1.901 at half the private state, 1.871 at equal state.
 3. **Speed** (in progress, benchmarks.md): 27.5 to 17.9 ms a step eager, 14.0 compiled and 12.3
    with two codes, against the transformer's 10.0 and 7.5. Chunks do not pay at 256 bytes as
@@ -358,13 +366,12 @@ works in its place.
 
 - Exact counting: parity drifts past 256 steps at any beta, and the fast compartments add drift
   to counts the rings alone keep exact (stage 8).
-- Non-abelian state: S3 is tracked past the training length by no variant, beta to 2 included.
-  One delta step a token is a rank-1 update with real eigenvalues (1, and 1 - beta along the
-  key): at beta 2 it reflects, which gives S3's transpositions, but a 3-cycle is a rotation by
-  2 pi / 3, with complex eigenvalues. Rings are abelian. The test: quaternion rings, each a unit
-  quaternion turned by the input, q_t = q_{t-1} exp(W x_t), non-commuting, a parallel prefix
-  product, read through its rotation matrix (sign-free); S3 is the triangle's rotation group in
-  SO(3).
+- Non-abelian state: one delta step a token is a rank-1 update with real eigenvalues (1, and
+  1 - beta along the key), so at beta 2 it reflects but cannot rotate, and a 3-cycle is a rotation
+  by 2 pi / 3; rings are abelian. Quaternion rings track S3 at 4 times the training length
+  (section 8); S3 is the triangle's rotation group in SO(3). Open: why they cost text 0.1 bits,
+  in reset windows as well as carried (not their starting turns alone: quiet turns 2.044 to
+  2.003), and exactness at any length, which needs them snapped to a finite group (stage 8).
 - Rules from examples: increment from two demonstrations at 0.41, half of what they determine.
 - Images trail the transformer by 1.8 points.
 - Recall costs text 0.1 bits; which compartments each domain needs.
