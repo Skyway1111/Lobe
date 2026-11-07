@@ -158,14 +158,14 @@ d 64 with 2.
 independent 256-byte windows. Carried: trained on 64 streams of 8 consecutive chunks, validation
 read as 16 contiguous streams with every carried state kept.
 
-Each model at its best of six learning rates (the trials below); the Lobe is the trimmed layer
+Each model at its best learning rate, each pushed until it fell (the trials below); the Lobe is the trimmed layer
 the trials found: predict only, two codes (N_f 256 with 8 active), no phase rings.
 
 | model | learning rate | parameters | state carried a layer (values) | reset | carried |
 |---|---|---|---|---|---|
-| transformer | 1.2e-2 | 859k | | 1.895 | |
+| transformer | 1.2e-2 to 2.4e-2 | 859k | | 1.894-1.895 | |
 | Transformer-XL, cache 256 | 1.2e-2 | 859k | 65,536 | 1.981 | 1.929 |
-| Lobe | 8e-3 | 860k | 33,664 | 1.919 | 1.768 |
+| Lobe | 8e-3 to 1.2e-2 | 860k | 33,664 | 1.908-1.919 | 1.768 |
 
 At equal steps:
 
@@ -175,7 +175,8 @@ At equal steps:
 | Transformer-XL, carried | 3.494 | 2.899 | 2.501 | 2.228 | 2.091 | 1.975 | 1.929 |
 | Lobe, carried | 2.804 | 2.292 | 2.087 | 1.945 | 1.867 | 1.790 | 1.768 |
 
-The Lobe's lead is its carried memory: reset it trails the transformer by 0.024 bits; carried it
+The Lobe's lead is its carried memory: reset it trails the transformer by 0.013-0.024 bits (1.908
+at 1.2e-2, where it carries the same 1.768); carried it
 leads by 0.127 at half Transformer-XL's state, reaching the transformer's final loss by about
 step 1,330, 1.9 times fewer bytes, and in 1.2 times less compiled time (11.5 against 7.5 ms a
 step). Transformer-XL trained on consecutive chunks does worse than the transformer on random
@@ -197,10 +198,15 @@ at 2e-3 (1.901):
 | no rings, convolution 8 | 1.823 | value 32, 8 fast, 16 slow, no rings | 1.878 |
 | learning rate 1e-3 | 1.933 | 4e-3 | 1.924 |
 
-The no-rings layer (8 active fast units) at 1e-3, 2e-3, 3e-3, 4e-3, 6e-3, 8e-3: 1.920, 1.832,
-1.807, 1.787, 1.777, 1.768; the transformer at 1e-3, 2e-3, 4e-3, 8e-3, 1.2e-2, 1.6e-2: 2.067,
-1.980, 1.927, 1.903, 1.895, 1.895. Kept: no rings for text, 8 active fast units, values as
-wide as d. Untried: learning rates above 8e-3 (the Lobe still improving); convolution wider
+Learning rates, carried for the no-rings layer (8 active fast units), reset for the transformer:
+
+| | 1e-3 | 2e-3 | 4e-3 | 8e-3 | 1.2e-2 | 1.6e-2 | 2.4e-2 | 3.2e-2 |
+|---|---|---|---|---|---|---|---|---|
+| Lobe | 1.920 | 1.832 | 1.787 | 1.768 | 1.768 | 1.779 | 1.802 | 1.826 |
+| transformer | 2.067 | 1.980 | 1.927 | 1.903 | 1.895 | 1.895 | 1.894 | 1.914 |
+
+(the Lobe at 3e-3 and 6e-3: 1.807, 1.777). Both peak between 8e-3 and 2.4e-2, the Lobe lower.
+Kept: no rings for text, 8 active fast units, values as wide as d. Untried: convolution wider
 than 8; F below 8 bits; the slow code narrower than 512 or sparser without rings; weight decay,
 warmup, batch and chunks a stream for either model; section 8's tests at tuned rates (all at
 3e-3).
