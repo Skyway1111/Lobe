@@ -308,6 +308,8 @@ squares or written by the delta rule) given the same examples. One seed; ranges 
   without reversal and complement); a quarter of the (operator, symbol) pairs held out.
 - **rename**: in context, 6 symbols and a permutation g as pairs (a, g(a)); queries ask g(a) or
   g(g(a)); trained on half the 256 8-bit codes, tested on the other half.
+- **recall** (Zoology's multi-query associative recall): n key-value pairs from 1,024 keys and
+  1,024 values, then every key again in a new order; trained at n, tested at n, 2n and 4n.
 - **increment**: in context, two 8-bit demonstrations of a bit-serial rule with one latent bit,
   then a query run without feedback; trained on every behaviour of the 512 rules but increment's
   and a held-out tenth. Search over the rules consistent with both demonstrations says what they
@@ -324,6 +326,21 @@ squares or written by the delta rule) given the same examples. One seed; ranges 
 The Lobe has 140-146k parameters; the transformer column gives d 64 / d 80 where they differ.
 With 5 operators every learner memorizes combine; with bytes given as bits a Hamming
 nearest-neighbour vote answers held-out pairs of bit-local maps (0.88): neither is a test.
+
+**Recall** (the text layer: predict only, 8 active fast units, no rings; one seed, 3,000 steps):
+
+| pairs | 16 | 64 | 256 | 512 (trained at 256) | 1,024 (trained at 256) |
+|---|---|---|---|---|---|
+| transformer, best rate (1e-3) | 1.000 | 0.001 | 0.001 | | |
+| Lobe, N_f 256 (16k state values a layer) | 1.000 | 1.000 | 0.996 | 0.902 | 0.537 |
+| Lobe, N_f 1,024 (65k) | 1.000 | 1.000 | 1.000 | 1.000 | 0.962 |
+
+The fixed state holds about one to two pairs per fast unit: at 1,024 pairs the wide Lobe recalls
+0.96 with a sixth of the 393k values a layer the transformer's cache would hold, and a decoded
+token still touches only k columns, so capacity costs state, not per-token work. The transformer
+learns recall at 16 pairs (1e-3; 3e-3 and 1e-2 do not) and at 64 at none of 3e-4, 1e-3 and
+3e-3 within these steps: an optimization limit, not a capacity one, where the Lobe's predict
+compartment is recall from step 0.
 
 **Tracking**: the running parity, sum mod 5 and product in S3 (non-abelian), each step
 predicted, trained at length 64; every Lobe is exact at 64 on parity and mod 5.
@@ -363,8 +380,9 @@ disjoint contexts disjoint rows. Memory layers and PEER retrieve from millions o
 slots learned offline (Berges 2024; He 2024); test-time training and Titans take a gradient step
 a token or chunk, where a write here is closed-form. Linear recurrences with only positive
 eigenvalues cannot count parity (Grazzi 2024); rings rotate, and beta extended to 2 gives the
-fast compartments negative eigenvalues (stage 1). The unmeasured risk at scale is retrieval
-precision at 100k tokens; the field's fallback is a few attention layers in the stack.
+fast compartments negative eigenvalues (stage 1). Retrieval precision at 100k tokens is
+unmeasured; recall's capacity follows N_f (section 8); the field's fallback is a few attention
+layers in the stack.
 
 ## 9. Build order
 
@@ -406,6 +424,9 @@ works in its place.
   (section 8); S3 is the triangle's rotation group in SO(3). Open: why they cost text 0.1 bits,
   in reset windows as well as carried (not their starting turns alone: quiet turns 2.044 to
   2.003), and exactness at any length, which needs them snapped to a finite group (stage 8).
+- Recall at scale: capacity follows N_f (section 8), so 100k tokens of distinct facts needs N_f in
+  the tens of thousands, which per-token decode affords (k columns) and training does not yet
+  (dense (B, T, N_f) codes and T x T x N_f products): the sparse compartment kernel (stage 3).
 - Rules from examples: increment from two demonstrations at 0.41, half of what they determine.
 - Images trail the transformer by 1.8 points.
 - Recall costs text 0.1 bits; which compartments each domain needs.

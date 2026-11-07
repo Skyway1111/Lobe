@@ -15,6 +15,8 @@ least squares or written by the delta rule) given the same examples.
   half of the 256 codes, tested on the other half.
 - compose: running parity, sum mod 5 and product in S3 (non-abelian), predicted every step,
   trained at length 64 and tested to 1,024. Any windowed lookup is at chance by construction.
+- recall: Zoology's multi-query associative recall, n key-value pairs then every key again;
+  trained at n, tested at n, 2n and 4n (`recall256`); a fixed state must hold n pairs.
 - increment: in context, two 8-bit demonstrations of a bit-serial rule with one latent bit
   (512 rules), then a query input whose outputs are predicted without feedback. Trained on every
   behaviour but increment's and a held-out tenth; tested on increment at 8, 16 and 32 bits and on
@@ -50,10 +52,12 @@ LEARNERS = {
     "lobe-beta2-uniform": {"beta_max": 2.0, "usage": False},
     "lobe-quat": {"rings": 8, "quats": 8},
     "lobe-quat-nofast": {"rings": 8, "quats": 8, "modes": ()},
+    "lobe-text": {"modes": ("predict",), "fast_N": 256, "fast_k": 8, "rings": 0},
+    "lobe-text-f1024": {"modes": ("predict",), "fast_N": 1024, "fast_k": 8, "rings": 0},
     "transformer": None,
     "transformer-d80": None,
 }  # d80: more parameters than the Lobe's
-STEPS = {"combine": 2000, "rename": 3000, "compose": 1500, "increment": 3000}
+STEPS = {"combine": 2000, "rename": 3000, "compose": 1500, "increment": 3000, "recall": 3000}
 
 
 def bits(v, n=8):
@@ -71,10 +75,10 @@ def make(learner, inp, out, tokens):
                **(kw or {})).to(DEV)  # fmt: skip
 
 
-def fit(net, draw, steps, bce):
-    opt = torch.optim.AdamW(net.parameters(), LR, weight_decay=0.01)
+def fit(net, draw, steps, bce, lr=LR):
+    opt = torch.optim.AdamW(net.parameters(), lr, weight_decay=0.01)
     for s in range(steps):
-        cosine(opt, s, steps, LR)
+        cosine(opt, s, steps, lr)
         x, y, m = draw(BATCH)[:3]
         o = net(x)[0][m]
         loss = F.binary_cross_entropy_with_logits(o, y[m]) if bce else F.cross_entropy(o, y[m])
@@ -377,9 +381,48 @@ class Increment:
                 "search": self.score(pred=search)}  # fmt: skip
 
 
+# ------------------------------------------------------------------ recall
+class Recall:
+    """Multi-query associative recall (Zoology's MQAR): n key-value pairs, then every key again in a
+    new order, each to be answered with its value. Keys and values are tokens from two disjoint
+    sets of 1,024. Attention's cache grows with n; a fixed state must hold n pairs."""
+
+    KEYS = 1024
+
+    def __init__(self, n):
+        self.n = n
+
+    def draw(self, B):
+        n, K = self.n, self.KEYS
+        keys = torch.rand(B, K, device=DEV).argsort(1)[:, :n]
+        vals = K + torch.randint(K, (B, n), device=DEV)
+        order = torch.rand(B, n, device=DEV).argsort(1)
+        x = torch.cat([torch.stack([keys, vals], 2).flatten(1), keys.gather(1, order)], 1)
+        y = torch.zeros_like(x)
+        y[:, 2 * n :] = vals.gather(1, order)
+        m = torch.zeros_like(x, dtype=torch.bool)
+        m[:, 2 * n :] = True
+        return x, y, m
+
+    def score(self, net):
+        """Recall at the trained n and at 2n and 4n pairs (keys permitting): what the state holds."""
+        torch.manual_seed(1)
+        out, n0 = {}, self.n
+        with torch.no_grad():
+            for n in (n0, 2 * n0, 4 * n0):
+                if n > self.KEYS:
+                    break
+                self.n = n
+                hits = [(net(x)[0].argmax(-1) == y)[m].float().mean().item()
+                        for x, y, m in (self.draw(32 * n0 // n) for _ in range(4))]  # fmt: skip
+                out[f"{n} pairs"] = float(np.mean(hits))
+        self.n = n0
+        return out
+
+
 # ------------------------------------------------------------------ runner
 def job(args):
-    test, learner, seed = args
+    test, learner, seed, lr = args
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.manual_seed(seed)
     t0 = time.time()
@@ -389,6 +432,11 @@ def job(args):
     elif test == "combine":
         t = Combine()
         net = fit(make(learner, 1 + t.OPS + t.SYMBOLS, 8, True), t.draw, STEPS[test], bce=True)
+    elif test.startswith("recall"):
+        t = Recall(int(test[6:]))
+        net = fit(
+            make(learner, 2 * t.KEYS, 2 * t.KEYS, True), t.draw, STEPS["recall"], bce=False, lr=lr
+        )
     elif test == "rename":
         t = Rename()
         net = fit(make(learner, 12, 8, False), t.draw, STEPS[test], bce=True)
@@ -423,9 +471,10 @@ if __name__ == "__main__":
     p.add_argument("--learners", nargs="*", default=["lobe", "lobe-beta2", "transformer"])
     p.add_argument("--seeds", type=int, default=1)
     p.add_argument("--workers", type=int, default=3)
+    p.add_argument("--lr", type=float, default=LR, help="recall's learning rate")
     a = p.parse_args()
     t0 = time.time()
-    jobs = [(t, ln, s) for t in a.tests for ln in a.learners for s in range(a.seeds)]
+    jobs = [(t, ln, s, a.lr) for t in a.tests for ln in a.learners for s in range(a.seeds)]
     results: dict = {t: {} for t in a.tests}
     with ProcessPoolExecutor(a.workers, mp_context=mp.get_context("spawn")) as ex:
         for test, learner, seed, n, score, wall in ex.map(job, jobs):
