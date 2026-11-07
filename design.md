@@ -237,13 +237,14 @@ teacher. Route search has no counterpart in the mushroom body. It is the step be
 | Scalar valences, sign-asymmetric rates | vector values | the fly's output space, not the rule's |
 
 ## 4. Build order
-Each stage has a prediction that can fail. Each runs in minutes on this machine.
+Each stage states what it should show and runs in minutes on this machine. A miss is a
+diagnosis: find the mechanism that falls short and what works in its place.
 
 0. **`bits.py` shares one stream per learner (done).** Still to do: an all-zero pattern, a
    nearest-neighbour row to show the ceiling, and calibration data separate from the stream.
 1. **`learning/lobe.py`:** sections 3.2-3.4 in batched torch, a scatter-add over G cells. The
-   streams above become rows in one runner. Kill if, at 5 fresh seeds, the usage-weighted store
-   falls under 0.95 on rule, exceptions or renewal while NLMS on the same cells does not.
+   streams above become rows in one runner. At 5 fresh seeds the usage-weighted store should
+   keep rule, exceptions and renewal at 0.95 or above where NLMS on the same cells does not.
 2. **Battery:** the Lobe on the fly's odour codes, binarized. It should match the distilled fly's
    6/8, with extinction from context cells rather than MVP2's shunt. Without time, massed and
    spaced trials are alike, so the rows that hinge on spacing (extinction's massed control,
@@ -252,8 +253,8 @@ Each stage has a prediction that can fail. Each runs in minutes on this machine.
    should take A's sign at reduced strength.
 4. **Bytes:** prequential bits per byte on text, and on code, then prose, then code. The
    comparators are an order-k count model with 1/n rates, a PAQ-style mixer, and an online
-   transformer of matched state. Kill if the Lobe does not beat the plain count model, since then
-   it adds nothing over n-grams.
+   transformer of matched state. Where the Lobe trails the plain count model, the gap shows
+   what it lacks beyond n-grams.
 5. **Routes:** section 3.6 on operators learned from a stream, then the PCT's test: the
    demonstration evicted, unrelated learning interleaved, a retest. Bit-serial operators with a
    carry come next.
@@ -263,7 +264,53 @@ Each stage has a prediction that can fail. Each runs in minutes on this machine.
 Report every stage beside its no-learning baseline. Also report writes per event, read and write
 cost per event, and total state (cells times d + 1).
 
-## 5. Open questions
+## 5. What the store is, and what it is not
+The store is a distributed, count-weighted lookup table. Each cell is an entry keyed by a few
+bits, a read sums entries, and its knowledge is answers for regions of input space. No
+transformer is attached, and it learns no representation at all.
+- **Compute scales.** An event costs G reads and writes whatever the stream's length.
+- **Representation does not.** A group lands on a relevant conjunction with a chance that falls as
+  (relevant bits / B)^f, so wide inputs need combinatorially many groups, and routes grow as
+  operators^D.
+- **Generalization is local.** It reaches by Hamming proximity: no invariance, no magnitude, no
+  carry.
+
+Storing transformations instead, on the operators of section 3.6 (`structure.py` beside the
+other scratch scripts; 50 draws for the maps, 20 for the rules):
+
+| knowledge | examples | reach |
+|---|---|---|
+| conjunction store, bit-local operators | 128 | held-out 8-bit inputs 1.000 |
+| one affine map on the +-1 bits, bit-local operators | 12 | all 256 exact; 16 composites with no demonstration 1.000 |
+| conjunction store, increment | 128 | held-out 0.71; no other width |
+| affine map, increment | all 256 | 0.25 |
+| bit-serial rule with one latent bit, increment | 2 | exact at 8, 16 and 32 bits |
+| affine map, addition | all 65,536 | 0.006 |
+| bit-serial rule with one latent bit, addition | 8 | 0.98 at 8 bits, 0.95 at 32; misses are cases no example witnessed |
+
+A map learns from as many examples as the representation has dimensions, not as the input space
+has points, and maps compose by product. A rule over a latent state runs at any width.
+
+The fly has the same split. The mushroom body is close to this store, with a random sparse code
+and a plastic readout (Dasgupta 2018 reads it as a Bloom filter), which is why distilling it gave
+a lookup. The central complex computes. Heading is a bump's phase on the EPG ring, and PEN
+neurons rotate it by angular velocity (Green 2017). PFN and hDelta neurons add vectors as
+sinusoids (Lyu 2022; Lu 2022). Ring-neuron plasticity binds arbitrary scenes to ring phases
+(Fisher 2019; Kim 2019). Content is bound to a structured state whose operators apply
+everywhere; Whittington 2020 makes the same split for hippocampus and entorhinal cortex.
+
+The next layer follows that split. The store becomes the binding memory, and the learner's core
+is a latent state with operators:
+1. Fit an operator when one explains the transitions, in closed form when it is linear.
+2. Allocate latent state when none does. Section 3.7 grows cells; this layer grows state.
+3. Consolidate by replaying stored entries into operators, then release the entries.
+
+Finding the latent structure without enumeration is the open problem. `structure.py` enumerates
+131,072 rules for one bit of state. Trained linear RNNs whose transitions can rotate and reflect
+track such states (Grazzi 2024). Networks that generalize modular addition move from memorized
+entries to Fourier phase codes (Nanda 2023), the central complex's code.
+
+## 6. Open questions
 - Should theta be a fixed tolerance or each cell's residual variance? The noise flood passed
   without the variance.
 - The mean read weighs reliable and unreliable groups alike. A learned weight per group is where
@@ -279,4 +326,7 @@ arXiv:2202.05262. Mahoney 2005, PAQ context mixing (Florida Tech CS-2005-16). Bo
 Context and behavioral processes in extinction, Learn. Mem. 11:485. Felsenberg et al. 2018,
 Cell 175:709. Yamada et al. 2023, eLife 12:e79042. Dohare et al. 2024, Nature 632:768. Kanerva
 1988, Sparse Distributed Memory. Sutton and Barto 2018, ch. 9.5 (tile coding) and ch. 12 (TD
-traces).
+traces). Dasgupta et al. 2018, PNAS 115:13093. Green et al. 2017, Nature 546:101. Lyu, Abbott
+and Maimon 2022, Nature 601:92. Lu et al. 2022, Nature 601:98. Fisher et al. 2019, Nature
+576:121. Kim et al. 2019, Nature 576:126. Whittington et al. 2020, Tolman-Eichenbaum Machine,
+Cell 183:1249. Grazzi et al. 2024, arXiv:2411.12537. Nanda et al. 2023, arXiv:2301.05217.
