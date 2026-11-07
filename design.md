@@ -48,7 +48,11 @@ convolution:
   row scaled, int8 or e4m3) reads enwik8 as fp32 does (two codes: 1.900 and 1.899 against
   1.901; every state in bf16, 1.901), a quarter of the bytes; counts and phases, a few hundred
   values, stay fp32. Training in bf16 (`tasks --amp`: codes, solve and turns kept fp32) costs
-  0.008 bits and is slower at d 128, where TF32 already runs the small products.
+  0.008 bits and is slower at d 128, where TF32 already runs the small products. F's values
+  spread over exponents (0.73 share bf16's top four exponent bits, where the weights' 0.9998 do;
+  median 0.49, largest 32), so row scaling, not dropping shared exponent bits (NF12), compresses
+  it. Decoding a token, a compartment reads and writes only the k columns of F its keys select,
+  3 dv k values (3,072 at dv 128, k 8), whatever N_f and the context; attention reads 2 d T.
 - **Slow compartment.** Learned by backprop; the covariance-preconditioned update tested in
   section 6 is the alternative.
 - **Rings.** Pure rotations with no decay: they count, keep position, integrate paths, and run
