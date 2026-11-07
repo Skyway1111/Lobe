@@ -1,15 +1,19 @@
-# Lobe: one learning layer for images, games and text
+# Lobe: one learning unit from raw bits
 
-The general learner after `learning/general.py`. The bar: one layer that serves an image
-classifier, a reinforcement-learned game agent and a text generator; that scales; that
-generalizes by structure rather than by lookup; that keeps learning after training; and that
-reaches a given loss in less training time than a transformer. At prototype scale it meets the
-first four and not the fifth. This document holds the layer, what the prototype measured (0.1-1M
-parameters, 2026-11-06/07), where training time goes and what the layer can take back, and the
-build order. The prototype lives outside the repository in `../l2f-scratch/lobe-review/`
-(`lobe_net.py` the layer, `tasks.py` every run below).
+The general learner after `learning/general.py`. The bar: a unit built from the fly's circuits
+that reads raw bits; serves an image classifier, a reinforcement-learned game agent and a text
+generator; scales; generalizes by structure rather than by lookup; keeps learning after training;
+and reaches a given quality in less training time than a typical transformer at every size of a
+declared range (section 7). The prototype (0.75-1.15M parameters, bytes rather than bits) learns
+enwik8 in fewer bytes than a transformer at approximately matched persistent state and loses on
+wall time; bits,
+structure and scaling are untested. This document holds the measured reference layer (section
+1), the proposed layer that must keep its advantage while winning on time (sections 2-3), the
+measurements, and the build order. The prototype lives outside the repository in
+`../l2f-scratch/lobe-review/` (`lobe_net.py` the layer, `tasks.py` every run, `xl_control.py` the
+Transformer-XL control).
 
-## 1. The layer
+## 1. The reference layer (measured)
 
 The fly has two learning systems. The mushroom body binds what it senses to outcomes: a sparse
 Kenyon-cell code addresses output synapses that dopamine neurons write in one shot, compartment
@@ -29,88 +33,144 @@ convolution:
     phi_t = phi_{t-1} + W_th LN(h)_t                rings: one phase each
     h <- h + s_t + sum over compartments of W_m F_t read_t + W_p [cos phi_t, sin phi_t]
 
-- **Fast compartments.** A write at beta 1 makes the read exact. The write key divides each unit
-  by its use count, so units many contexts share move least: rules stay in shared units and
-  exceptions go to rare ones (ROME's closed-form edit with the diagonal of the key covariance).
-  A whole sequence solves at once, (I + diag(beta) A) delta = diag(beta) u with A_tj = key_t .
-  khat_j for j < t, one unit-triangular solve per chunk. The state (F, n, last code) carries
-  across chunks, documents and episodes. The parallel form matches the step-by-step rule to
-  1e-16, and two chunks match one.
-- **Slow compartment.** Learned by backprop, or written by the same rule at the batch scale with
-  backprop's error as its teacher (section 4): the one mechanism at two speeds.
+- **Fast compartments.** A write at beta 1 makes the read exact for its key. The write key divides
+  each unit by its use count, so for a given key the less-used units move most; whether this
+  protects reusable features from interference is tested. This is a count heuristic, not the
+  diagonal of the key covariance, and it is free of the counts' common scale. The update F (I -
+  beta key khat^T) + beta u khat^T is the generalized delta rule's identity-plus-low-rank form,
+  RWKV-7's family with the use count as its vector-valued rate. Its transitions do not commute,
+  and with khat oblique to key their products are not bounded by their eigenvalues. A sequence
+  solves at once, (I + diag(beta) A) delta = diag(beta) u with A_tj = key_t . khat_j for j < t,
+  one unit-triangular solve per chunk.
+- **Carried state.** Each compartment's F, counts and last code, the convolution's last three
+  inputs and the rings' phase (mod 2 pi) carry across chunks, documents and episodes: one call
+  over 512 bytes matches two of 256 to 2e-15 in float64.
+- **Slow compartment.** Learned by backprop; the covariance-preconditioned update tested in
+  section 6 is the alternative.
 - **Rings.** Pure rotations with no decay: they count, keep position, integrate paths, and run
-  as a cumulative sum in parallel.
+  as a cumulative sum in parallel. A float phase is exact only to its precision; exact counts at
+  any length need integer state mod q (stage 8).
 - **Silent start.** Ring and recall readouts start at 1% of the default initialization, so they
   add noise only once reading them pays. Rings read at full scale from the start cost 0.28 bits a
   character on Tiny Shakespeare.
-- **Costs.** About 13 d^2 multiply-adds a token at N 4d, k N/16 and two compartments: 4 d^2 each
-  for the expansion and the recall query, 5 d^2 for the compartments' projections, reads and
-  writes, d^2/4 for the slow read; constant in the sequence's length. Memory per compartment is
-  N d at k d a token, so N can grow (product keys at scale) without compute. Training costs L^2 a
-  chunk of L.
+- **Costs**, a token, with sparse reads: about 4 d^2 for the expansion, d^2/4 the slow read, 2
+  d^2 a compartment's projections and 3 k d its state, so about 7 d^2 for predict alone and 7
+  more for recall with its query; the prototype computes the state densely, 12 d^2 more a
+  compartment at N 4d. A transformer block costs 12 d^2 + 2 T d. Training adds a triangular
+  solve a chunk. Plain PyTorch at 256 bytes: 36 ms a step for predict alone, 79 with recall,
+  against the transformer's 17.
 
 | Part | In the fly | What it is for |
 |---|---|---|
 | Expansion, top-k | Kenyon cells, APL | addresses: a write touches k of N rows |
+| Fast and slow codes (section 2) | gamma and alpha-beta Kenyon cells | private short-term memory, shared long-term memory |
 | Slow compartment | KC-to-MBON synapses learned over a lifetime | the layer's learned function |
 | Predict, recall compartments | compartments that dopamine writes in one shot, each by its own rule | learning in context and after training |
 | beta, u | the dopamine neuron's teaching signal | when and what to write; the reward as input makes it a reward teacher |
-| Usage-divided write key | consolidated synapses that resist change | rules survive exceptions |
-| Rings | EPG ring, PEN rotation, PFN and hDelta | counts, positions, paths |
+| Usage-divided write key | consolidated synapses that resist change | what is shared moves least (tested) |
+| Rings | EPG ring, PEN rotation, PFN and hDelta | counts, positions, paths, frames |
+| Bit path, boundaries (section 3) | receptor adaptation: the periphery transmits change | compute where the stream is not yet predicted |
 
-## 2. Each domain
+## 2. The proposed layer: two codes
 
-- **Text.** Bytes in, the next byte out. Predict binds each context to what followed it, which is
-  induction. Carried, it keeps learning from everything read.
-- **Images.** 4x4 patches in raster order, classified from the last step. The scan is a path the
-  rings can integrate. Classes added after training are writes to the slow compartment that the
-  usage-divided key keeps off the old classes' shared units.
+The reference shares one code between its slow and fast compartments, so private fast state
+grows with N: N d values a compartment per stream, 512 MiB fp32 at N 2^20 and d 128. The
+proposal separates them, as the fly does: gamma Kenyon cells feed the compartments that hold
+short-term memory, alpha-beta cells those that hold long-term memory (Zars 2000; Isabel 2004;
+Aso 2014). The anatomy motivates the split; capacity and kernels decide its sizes.
+
+- **Fast code.** Its own top-k, width N_f fixed and independent of model size, k fixed.
+  Private per stream: 2 N_f d values a layer for two compartments, 2 MiB fp32 at N_f 256 and d
+  1,024. 256 is today's chunked-kernel width (fla's DPLR asserts it), an engineering bound.
+- **Slow code.** Shared, no per-stream state; N grows at fixed k, under product keys at scale
+  (Lample 2019). Trained by Adam first. The covariance-preconditioned update tested in section 6
+  needs an N x N covariance, 4 TiB
+  fp32 at N 2^20, so at scale only a budgeted approximation (diagonal, bounded blocks) can be
+  tried, and it stays only by beating Adam on the same memory.
+- **Cost** a token at d 1,024, N_f 256 and two compartments: their projections 4 d^2, their
+  recurrent state 1.5 d^2, the fast code and recall query 0.5 d^2, the slow code's product-key
+  query about 1 d^2 a head, plus chunk overhead; constant in context.
+
+This is a hypothesis: it inherits the reference's data efficiency (section 5) only by matching
+it (stage 2).
+
+## 3. Raw bits
+
+- **Input.** Signed bits, one a step, through an affine map: no vocabulary table, no assumed
+  frame. A ring with q 8 can learn a byte's frame; others a pixel's or a row's.
+- **Bit path.** A narrow causal layer reads every bit and predicts the next, so a prediction
+  exists at every bit.
+- **Boundaries.** Learned under a compute budget, they close chunks; the deep stack steps once a
+  chunk and its output reaches every later bit (H-Net's routing and dechunking, Hwang 2025;
+  BLT's entropy patches, Pagnoni 2024). The bit path's surprise is a candidate boundary signal,
+  as receptors signal change (Nagel and Wilson 2011), not the definition: noise is surprising
+  and useless, and surprise measures the predictor's ignorance, not what deeper computation
+  adds.
+- **Cost a bit** is C_local + C_deep / E[chunk length]. The local cost remains and chunks can
+  shrink to one bit, so the saving is measured, not guaranteed.
+- **Scoring.** Text is the total negative log-likelihood of the same bytes in bits per byte, each
+  byte's eight conditional bit losses summed, the front end and boundary learning in the cost.
+  Two comparisons: the whole system against a byte-level transformer, and the Lobe swapped for a
+  transformer block inside the same front end, which attributes the gain.
+
+## 4. Each domain
+
+- **Text.** Bits in, the next bit out (bytes in the prototype). Predict binds each context to
+  what followed it, which is induction. Carried, it keeps learning from everything read.
+- **Images.** In the prototype 4x4 patches in raster order, classified from the last step; as
+  bits, the pixel stream with rings for its frame. Classes added after training are writes;
+  whether the usage-divided key keeps them off the old classes' shared units is measured (stage 6).
 - **Game agents.** Each step is the observation, last action and last reward in, a policy and
   value out, trained by actor-critic. With the reward as input, beta and u act as the dopamine
   teacher, and recall holds what an episode taught (where the goal was). Rings integrate
   self-motion and keep timers. For a real-time strategy game a frame is a set of entity tokens
-  through the same layer, the compartments carry the match (where the enemy's base was is a
-  recall), and the cost per token stays constant as the match runs, where attention over the
-  match's history could not.
+  through the same layer, the compartments carry the match, and the cost a token stays constant
+  as the match runs, where attention over the match's history could not.
 
-## 3. Measurements
+## 5. Measurements
 
-One seed unless stated. Prototype kernels are plain PyTorch: a Lobe step costs 3.6 times a
-transformer step at 256 tokens (47 against 13 ms). Text and images use d 128 and 64 with 4
-layers; agents and tracking use d 64 with 2.
+One seed unless stated. Text and images use d 128 and 64 with 4 layers; agents and tracking use
+d 64 with 2.
 
 **Text: enwik8.** Raw bytes; 90M for training and the next 1M for validation. 2,500 steps of
-64 x 256 bytes is 41M bytes, so no byte is seen twice.
+64 x 256 bytes from random starts process 41M bytes, about 33M distinct. Reset: validation in
+independent 256-byte windows. Carried: trained on 64 streams of 8 consecutive chunks, validation
+read as 16 contiguous streams with every carried state kept.
 
-| model | parameters | memory reset every 256 bytes | memory carried | minutes |
+| model | parameters | state carried a layer (values) | reset | carried |
 |---|---|---|---|---|
-| transformer, 2,500 steps | 859k | 1.980 | 256-byte window | 0.7 |
-| transformer, 6,875 steps (the Lobe's wall time) | 859k | 1.847 | 256-byte window | 1.6 |
-| Lobe, predict only, N 512 | 752k | 1.991 | | 1.4 |
-| the same, trained with memory carried | 752k | 2.070 | 1.920 | 1.5 |
-| Lobe, predict and recall, N 320 | 852k | 2.086 | | 1.3 |
-| the same, trained with memory carried | 852k | 2.135 | 1.942 | 1.4 |
+| transformer | 859k | | 1.980 | |
+| transformer, 2.75 times the steps | 859k | | 1.847 | |
+| transformer, 2,048-byte windows, 8 a step | 859k | | 2.072 | |
+| Transformer-XL, cache 256 | 859k | 65,536 | 2.035 | 1.980 |
+| Transformer-XL, cache 512 | 859k | 131,072 | 2.052 | 1.998 |
+| Lobe, predict only | 752k | | 1.991 | |
+| the same, trained carried | 752k | 66,960 | 2.067 | 1.900 |
+| Lobe, predict and recall, N 320 | 852k | | 2.086 | |
 
-At matched bytes the Lobe matches the transformer, and with its memory carried it beats it.
-At matched wall time the transformer leads by 0.07 to 0.14 bits, the price of the prototype's
-step. Recall costs text about 0.1 bits here, confounded with the smaller N. On Tiny Shakespeare
-at equal steps: the transformer scores 2.263; the Lobe (predict only) 2.185; without rings
-2.202; without rings or fast compartment 2.227. Longer training overfits there, since 2,500
-steps already see each character about 40 times.
+At equal steps:
 
-**Learning after training.** A validation passage, 4 others (1,024 bytes), the passage again,
-64 times, by the models trained with memory carried:
+| steps | 100 | 250 | 500 | 1,000 | 1,500 | 2,000 | 2,500 |
+|---|---|---|---|---|---|---|---|
+| transformer | 3.520 | 2.702 | 2.364 | 2.154 | 2.060 | 1.997 | 1.980 |
+| Transformer-XL, cache 256, carried | 3.737 | 2.911 | 2.461 | 2.201 | 2.083 | 2.007 | 1.980 |
+| Lobe, predict only, carried | 3.034 | 2.509 | 2.270 | 2.071 | 1.967 | 1.913 | 1.900 |
 
-| model | first reading | repeat, memory reset | repeat, memory carried | between, reset | between, carried |
-|---|---|---|---|---|---|
-| predict only | 2.021 | 2.021 | 1.635 | 2.071 | 2.125 |
-| predict and recall | 2.082 | 2.082 | 1.768 | 2.131 | 2.170 |
+At approximately matched persistent state the carried Lobe leads both at every measured
+checkpoint and passes their 2,500-step
+loss before step 1,500: about 1.7 times fewer bytes, with fewer parameters. A transformer gains
+nothing here from a longer cache or window. At 36 against 17 ms a step that is about 0.8 times
+the transformer's speed in wall time. Reset, the Lobe matches the transformer; recall costs text
+0.1 bits, confounded with the smaller N. On Tiny Shakespeare at equal steps: the transformer
+2.263; the Lobe (predict only) 2.185; without rings 2.202; without rings or fast compartment
+2.227.
 
-The memory learns a passage from one reading, with no gradient, past any context window. It
-costs unrelated text 0.04 to 0.05 bits. A model trained with its memory reset reads a carried
-memory as foreign input and degrades (2.18 and 3.72 on contiguous validation): learning after
-training has to be trained. The carried figures read validation as 16 streams of 244 chunks,
-30 times the 8 chunks of carried memory in training.
+**Learning after training.** A validation passage, 4 others (1,024 bytes), the passage again, 64
+times, by the carried predict-only Lobe: the first reading 2.015; the repeat with memory reset
+2.015, carried 1.652; the passages between, reset 2.068, carried 2.132. The memory learns a
+passage from one reading, with no gradient, across the tested 1,024 intervening bytes, and costs
+unrelated text 0.06 bits. This shows memory, not structure (section 8). A model trained with its
+memory reset degrades when read with it carried: learning after training has to be trained.
 
 **Images: MNIST** as 49 patches, 3 epochs.
 
@@ -118,8 +178,6 @@ training has to be trained. The carried figures read validation as 16 streams of
 |---|---|---|
 | transformer, bidirectional, mean of steps | 202k | 0.981 |
 | Lobe, causal, last step | 281k | 0.963 |
-
-An earlier bidirectional Lobe with the mean read scored 0.955. The gap is open (section 7).
 
 **Agents.** Actor-critic, 256 environments. CartPole hides the velocities, so they must be
 inferred over time; 200 iterations. In the water maze on a 7x7 grid the goal is hidden and
@@ -132,8 +190,8 @@ moves every episode; reaching it pays 1 and drops the agent on a random cell; 10
 | LSTM | 67k | 185 | 5.63 |
 | transformer | 101k | 180 | 4.99 |
 
-All three solve CartPole. In the maze the transformer's 4.99 falls between the Lobe's two
-initializations and the LSTM leads. Predict alone scored 3.92: recall is what an agent needs.
+All three solve CartPole. In the maze the LSTM leads. Predict alone scored 3.92: recall is what
+an agent needs.
 
 **State tracking.** The running sum mod 2 (parity) and mod 5 of a digit stream, predicted every
 step, trained at length 64; ranges over 3 seeds; the Lobe has 140k parameters and the
@@ -147,168 +205,129 @@ transformer 100k.
 
 The Lobe learns parity on every seed, and the transformer never does. Mod-5 counts stay exact
 at 16 times the training length on most seeds; parity drifts past the training length, because
-a continuous rotation learned near pi is not pi.
+a float rotation learned near pi is not pi.
 
-## 4. Training time
+## 6. Training time
 
-Training time is tokens to the loss, times multiply-adds a token, times wall per multiply-add.
-The layer changes each by a different mechanism, and each mechanism has a measurement that
-decides it. One is decided in the layer's favour in steps, none in wall.
+Training time is bytes to the quality, times multiply-adds a byte, times wall per multiply-add.
 
-**Multiply-adds a token.** A transformer block costs 12 d^2 + 2 T d (projections, the
-feed-forward, attention over the T tokens in view); a Lobe layer about 13 d^2 (section 1),
-constant in T. Equal at d 128 and T 256; half at d 1,024 and T 8,192; the ratio grows with the
-context. The prototype runs 3.6 to 6 times slower because PyTorch forms the compartments as
-T x T x N products and scatters N-wide. The kernel (stage 1) is where this factor is won or
-not; until it exists the transformer wins every wall-clock comparison here.
+**Multiply-adds a byte.** Sections 1 and 2: constant in context, where attention grows with it;
+the bit front end divides the deep stack's share by the chunk length.
 
-**Tokens to the loss.** Three mechanisms.
+**Bytes to the quality.** Three mechanisms.
 
 - *Circuits at step 0.* Induction (predict), counting (rings) and retrieval (recall) are in the
-  layer before training; a transformer finds each by descent. Measured: Shakespeare 2.185
-  against 2.263 at 2,500 steps; enwik8 1.991 against 1.980; at 300 steps the Lobe trails,
-  2.624 against 2.591. No gain measurable at this scale.
-- *Memory written, not descended.* The fast compartments' write, applied to the slow
-  compartment and the head after each backward: W -= beta (sum_t g_t c_t^T) S^-1, with g_t
-  backprop's error at the layer's output and S the forgetting covariance of its codes. This is
-  recursive least squares on the targets (output - error), ROME's edit every batch, the fly's
-  rule with backprop as the teacher; an N x N solve a layer a step, nothing at N 512. Measured
-  at 300 steps on Shakespeare, window 16 batches (`tasks.py text lobe-solve...`): the head
-  written, 3.54 bits at step 50 against Adam's 3.74 and 2.65 against 2.62 at step 300; the
-  slow compartments written at beta 1/4, 2.62 against 2.62; both at beta 1, 2.73 (several
-  writers on one residual stream overshoot by their count; they must share the step or solve
-  jointly). Faster off the start, equal after. The reason is arithmetic: Adam moves a weight
-  about lr a step it has a gradient, so a unit visited every step covers a unit distance in
-  1/lr steps, 500 here, after which Adam's running average equals least squares'. The exact
-  write stays ahead for the whole run only for units a batch rarely visits, which at 16k
-  tokens a step and k 32 means N in the millions (memory layers at 1.3B already match a dense
-  model of twice the compute under Adam, Berges 2024), or a learner fed one token at a time, or
-  targets that stand still: learning after training (section 3, a passage in one reading) and
-  classes added after training. Prediction for stage 2: at N 2^20 under product keys the
-  exact-write memory reaches the transformer's enwik8 loss in fewer tokens than the same
-  memory under Adam. If not, the slow path stays Adam's everywhere.
-- *Memory carried through training.* Trained with its state carried, the model offloads what
-  it read to the compartments and its slow weights learn only what is general. enwik8, the full
-  validation set at each step; the carried model reads it as 16 streams with its memory carried,
-  the others in 256-byte windows; the Lobe here is predict and recall at N 512, 1.15M parameters:
+  layer before training. Carried, the Lobe leads at step 100 (3.034 against 3.520). Reset, no
+  gain is measurable at this scale: at 300 steps on Shakespeare it trails, 2.624 against 2.591.
+- *Memory carried through training.* About 1.7 times fewer bytes at approximately matched state
+  (section 5), the one mechanism measured to pay. Whether it makes the slow weights specialize in
+  general structure is untested.
+- *The slow compartment written, not descended.* W -= beta (sum_t g_t c_t^T) S^-1, with g_t
+  backprop's error at the layer's output and S the forgetting covariance of its codes:
+  covariance-preconditioned descent, K-FAC's input-side factor (Martens and Grosse 2015), the
+  fast compartments' write at the batch scale. On Shakespeare at N 4d, window 16 batches: the
+  head written, 3.54 bits at step 50 against Adam's 3.74 and 2.65 against 2.62 at step 300; the
+  slow compartments written at beta 1/4, 2.62 against 2.62; both at beta 1, 2.73 (writers on one
+  residual stream overshoot by their count). Faster off the start, equal after: no advantage kept
+  in these runs. At large N only budgeted approximations of S will be tested (section 2).
 
-| steps | 100 | 250 | 500 | 1,000 | 1,500 | 2,000 | 2,500 |
-|---|---|---|---|---|---|---|---|
-| transformer | 3.520 | 2.702 | 2.364 | 2.154 | 2.060 | 1.997 | 1.980 |
-| Lobe, memory reset | 3.396 | 2.805 | 2.486 | 2.211 | 2.093 | 2.036 | 2.022 |
-| Lobe, memory carried | 3.136 | 2.767 | 2.424 | 2.163 | 2.012 | 1.950 | 1.926 |
+**Wall per multiply-add.** The kernel (stage 3). Sparse slow reads may reduce backward work;
+dense DPLR training costs, and any gain from sparse compartment kernels, are measured.
 
-The carried Lobe leads at step 100 (induction before any training), trails to step 1,000,
-leads by 1,500 and reaches the transformer's 2,500-step loss near step 1,800: 1.4 times fewer
-steps, at 6 times the wall (79 against 10 ms a step). The reset Lobe trails throughout; this
-configuration carries recall, which costs text (section 3).
+The hypothesis, stated so it can lose: the two-code layer on the bit front end keeps the
+reference's data efficiency and, with the kernel, reaches every target of section 7 in less wall
+time than the transformer at every size of its range. It fails if the transformer reaches a
+target first at any size. The fly-derived parts (usage keys, rings, the sparse slow code) earn
+their place only by also beating Gated DeltaNet and RWKV-7.
 
-**Wall per multiply-add.** The kernel. With it, the backward through the slow read and the
-compartments is k-sparse, so a layer's backward is near its dense part (the expansion and the
-query) rather than twice the forward as a transformer's is.
+## 7. The success condition
 
-The bet, stated so it can lose: at 10-100M parameters and 8,192-byte contexts, constant cost a
-token (2x), a large exact-write memory (Berges' 2x under Adam, more under the write) and memory
-carried across documents (1.4x in steps above) together reach a given enwik8 loss in a third
-of the transformer's wall time. Stage 2 measures each alone and all together. At 256-byte
-contexts and N 4d the only advantage is the carried memory's 1.4x in steps, and the prototype
-gives it back six times over in wall.
+Budgeted scaling experiments: 0.1M, 1M and 10M parameters, each run under 15 minutes on the
+development machine, and one 100M run with its projection stated before it starts. Three or four
+sizes are evidence across the range, not proof at every size between.
 
-## 5. Why it is not a lookup table, and how it scales
+- **Tasks and targets.** enwik8 as bits, in bits per byte, the target the transformer's loss at
+  its own budget; the water maze, in return; MNIST from bits, in accuracy.
+- **Baselines**, each tuned independently at an equal trial count (learning rate, warmup): a
+  byte-level transformer, the immediate control; Gated DeltaNet and RWKV-7, the nearest
+  relatives; a tokenized transformer before any claim about practical language training. Each
+  result states which comparison it supports.
+- **Reported separately:** time to quality, bytes to quality, peak memory. Repeated seeds for the
+  comparisons that decide the claim.
 
-A lookup table has one key an entry, no learned similarity and no composition. Here a value
-written at one context is read by every context that shares its units, in proportion to the
-overlap, and W_e learns which inputs share units; the slow compartments are the feed-forward's
-role (keys and values, Geva 2021) on a sparse key; depth composes, since a value in layer l is
-a cue in layer l+1. Attention is this layer's dense corner: one compartment, dense keys, every
-token written without correction, a softmax read, no usage weighting, the state dropped at the
-window's edge (Bricken and Pehlevan 2021; Schlag 2021). Against the field: delta-rule layers
-(DeltaNet, Gated DeltaNet, RWKV-7) write a dense d by d state with a scalar rate, where the
-sparse key gives N d of capacity at k d a token and lets disjoint contexts not interfere;
-memory layers and PEER retrieve from millions of product-key slots learned offline, where the
-same addresses here take one-shot writes in context and after training; test-time training and
-Titans take a gradient step a token or chunk, where a write here is closed-form and touches k
-rows; diagonal state spaces cannot count parity without negative eigenvalues (Grazzi 2024),
-where rings reach every cyclic group. Each part has a precedent at scale: product-key memories
-to 128B parameters (Berges 2024), chunked delta-rule layers to 1-7B, rings at m d. The
-unmeasured risk is retrieval: a top-k key with exact zeros is a hard match, but whether it
-holds softmax attention's precision on needle tasks at 100k tokens is stage 2's question, and
-the fallback is the field's, a few attention layers in the stack.
+## 8. Lookup or structure
 
-## 6. Build order
+A lookup table has one key an entry, no learned similarity and no composition. In the Lobe a
+value written at one context is read by every context that shares its units, in proportion to
+the overlap; W_e learns which inputs share units; the slow compartment is the feed-forward's role
+(keys and values, Geva 2021) on a sparse key; depth composes, since a value in layer l is a cue
+in layer l+1; rings count by rule. That permits generalization by structure. It does not show
+that the trained model uses it, and re-reading a passage shows memory. The tests (stage 1):
+held-out combinations of seen parts, renamed symbols, compositions longer than any trained, and
+increment from two examples run at 32 bits, each against a nearest-neighbour memory and an
+associative-memory baseline.
+
+Relatives. Linear attention is the fast compartment's dense corner: one compartment, dense
+keys, every token written without correction, the state dropped at the window's edge (Schlag
+2021); softmax attention approximates a sparse distributed memory (Bricken and Pehlevan 2021).
+DeltaNet and Gated DeltaNet correct each write with a dense key and a scalar rate; RWKV-7 adds a
+vector-valued rate, of which the usage-divided key is one choice, where the sparse key here gives
+disjoint contexts disjoint rows. Memory layers and PEER retrieve from millions of product-key
+slots learned offline (Berges 2024; He 2024); test-time training and Titans take a gradient step
+a token or chunk, where a write here is closed-form. Linear recurrences with only positive
+eigenvalues cannot count parity (Grazzi 2024); rings rotate, and beta extended to 2 gives the
+fast compartments negative eigenvalues (stage 1). The unmeasured risk at scale is retrieval
+precision at 100k tokens; the field's fallback is a few attention layers in the stack.
+
+## 9. Build order
 
 Each stage says what it should show. A miss is a diagnosis: find what falls short and what
 works in its place.
 
-1. **Speed.** A chunked Triton kernel for the compartments (the triangular solve and the N-wide
-   products dominate), sparse gathers of k of N, product keys for the expansion and the recall
-   query (4 d^2 each today), `torch.compile`. Target: the transformer's step at 256 tokens, and
-   below it past 1,000, where attention grows and the Lobe does not.
-2. **Training time, decided.** enwik8 at 10-100M parameters against a transformer and Gated
-   DeltaNet at matched compute, contexts of 256 and 8,192, steps and wall to each loss: memory
-   reset, memory carried, and the exact-write memory at N 2^20 against the same memory under
-   Adam. Section 4's bet lives or dies here; so does recall's cost on text. Needle retrieval at
-   100k tokens against attention.
-3. **Images.** Two rings per scan, one turned by a column step and one by a row step, so
-   position is a 2-D phase; a bidirectional scan. Then CIFAR-10. Then classes added after
-   training, written by the compartments alone, with old classes measured.
-4. **Agents.** Several seeds in the maze, where the LSTM leads and recall must earn its place;
-   then harder memory tasks; then a real-time strategy environment, with the BroodWarBot
-   repository's game as the target.
-5. **Exact rings.** Length curricula, ring selection, attractor clean-up: counts exact at any
+1. **Structure**, cheap and first: section 8's tests, and beta in [0, 2] on the tracking tasks.
+   What they show shapes what is scaled.
+2. **Two codes** (section 2) against the reference on enwik8, carried, at matched state: it should
+   keep 1.90.
+3. **Speed.** The compartments on fla's chunked DPLR with identity decay, checked against the
+   prototype's solve on outputs, gradients and carried state; a profile; a sparse kernel only
+   where the profile shows what it must save; product keys for the slow code; `torch.compile`.
+   Target: the transformer's step at 256 bytes.
+4. **Bits.** Section 3's front end in bits per byte, with the unit swap.
+5. **Scaling.** Section 7.
+6. **Images.** Two rings per scan, one turned by a column step and one by a row step; a
+   bidirectional scan; CIFAR-10; classes added after training, written by the compartments
+   alone, with old classes measured.
+7. **Agents.** Several seeds in the maze, where the LSTM leads and recall must earn its place;
+   harder memory tasks; a real-time strategy environment, BroodWarBot's game.
+8. **Exact rings.** Integer state mod q, length curricula, ring selection: counts exact at any
    length on every seed.
-6. **Teachers in place of backprop after training.** The slow compartment keeps learning online
-   by section 4's write from a local error (synthetic gradients, the dopamine neurons' role),
-   with the usage-divided key protecting what is shared.
+9. **Teachers in place of backprop after training.** The slow compartment keeps learning online
+   from a local error (synthetic gradients, the dopamine neurons' role), with the usage-divided
+   key tested as what protects the shared units.
 
-## 7. Open problems
+## 10. Open problems
 
-- Rings count exactly on some seeds, and parity drifts past the training length.
+- Exact counting: parity drifts past the training length (stage 8).
 - Images trail the transformer by 1.8 points.
-- Recall's cost on text, its N-wide query, and which compartments a layer needs.
-- Persistent memory forgets only by overwrite. Whether that holds a long stream's knowledge, or
-  a decay gate is needed, is measured at stage 2.
-- Rotations commute. Stacks, brackets and other non-commuting state need a compartment that
-  writes operators rather than values.
-- Several exact writers on one residual stream: a joint solve over the layers' concatenated
-  codes, or the step shared.
-
-## 8. The proposals this replaces, checked
-
-Three designs were reviewed against the bar in the first paragraph.
-
-- **The Plastic Circuit Transformer** was right that `general.Learner.value` is one linear
-  readout of the code at a fixed state, that restoration couples every write to forgetting,
-  that compute is not evidence, and that the linear unit's failure in `bits.py` is the squared
-  loss (every block is linearly separable). Its architecture is a pretrained mixture of experts
-  with per-edge fast weights, a protected subspace per connection (OWM), structural growth and
-  a controller trained on episodes to value edits. The edge search over an operator bank has no
-  scaling story, and the controller adds training rather than removing it. Its protected-edit
-  cost ||r||^2 / ||q||^2 is the usage-divided key's full-subspace form, and survives as the
-  signal that a layer's code is full and N should grow.
-- **The first Lobe draft** (compartment ladder, information clock, teachers meta-trained
-  through unrolled episodes, relief term) was checked on its own bit task: a normalized delta
-  rule on its code matched or beat it on every column, and a nearest-neighbour memory saturates
-  the task. Its ladder repaired damage its own retention caused (one store without decay kept
-  recurring patterns at 1.00 and early one-offs at 0.94, against the ladder's 0.96 and 0.65);
-  its clock ticked on predicted events, 0.18-0.32 nats each, and aged another memory from 1.00
-  to 0.20 over 50 of them; its relief term was 1/k of the write; meta-training through a
-  plastic loop costs more than backprop. What held is in section 1: exact zeros in the code,
-  signed vector values, one-shot delta writes, a read that is not a write, no restoration, and
-  compartments with their own teachers.
-- **The layer above**, before this revision, met generality, post-training learning and state
-  tracking and said nothing about training time. The obvious lever, the exact write for the
-  slow path, was built and measured (section 4): a wash at N 4d, with the condition under which
-  it pays now known. The training-time case moved to where the arithmetic puts it, with its
-  measurements in stage 2.
+- Recall costs text 0.1 bits; which compartments each domain needs.
+- Persistent memory forgets only by overwrite: whether that holds a long stream's knowledge, or a
+  decay gate is needed.
+- Oblique transitions' products are unbounded in principle, and nesting (brackets, stacks) is not
+  regular: negative eigenvalues alone do not give it.
+- When a code is full: OWM's protected-edit cost ||r||^2 / ||q||^2 as the signal to grow N.
 
 ## Sources
 Green et al. 2017, Nature 546:101. Lyu, Abbott and Maimon 2022, Nature 601:92. Lu et al. 2022,
-Nature 601:98. Meng et al. 2022, ROME, arXiv:2202.05262. Schlag, Irie and Schmidhuber 2021,
-arXiv:2102.11174. Yang, Kautz and Hatamizadeh 2025, Gated DeltaNet, arXiv:2412.06464. Peng et
-al. 2025, RWKV-7, arXiv:2503.14456. Berges et al. 2024, memory layers at scale,
-arXiv:2412.09764. Sun et al. 2024, TTT, arXiv:2407.04620. Behrouz et al. 2025, Titans,
-arXiv:2501.00663. Grazzi et al. 2024, arXiv:2411.12537. Jaderberg et al. 2017, synthetic
-gradients, arXiv:1608.05343. Geva et al. 2021, arXiv:2012.14913. Bricken and Pehlevan 2021,
-arXiv:2111.05498. Zeng et al. 2019, OWM, Nat. Mach. Intell. 1:364. Albus 1975, CMAC, J. Dyn.
-Sys. Meas. Control 97:220. Mahoney, enwik8, mattmahoney.net/dc/textdata.
+Nature 601:98. Zars et al. 2000, Science 288:672. Isabel, Pascual and Preat 2004, Science
+304:1024. Aso et al. 2014, eLife 3:e04577. Nagel and Wilson 2011, Nat. Neurosci. 14:208. Schlag,
+Irie and Schmidhuber 2021, arXiv:2102.11174. Bricken and Pehlevan 2021, arXiv:2111.05498. Yang
+et al. 2024, DeltaNet, arXiv:2406.06484. Yang, Kautz and Hatamizadeh 2025, Gated DeltaNet,
+arXiv:2412.06464. Peng et al. 2025, RWKV-7, arXiv:2503.14456. Flash-linear-attention,
+github.com/fla-org/flash-linear-attention. Lample et al. 2019, product keys, arXiv:1907.05242.
+Berges et al. 2024, memory layers at scale, arXiv:2412.09764. He 2024, PEER, arXiv:2407.04153.
+Sun et al. 2024, TTT, arXiv:2407.04620. Behrouz et al. 2025, Titans, arXiv:2501.00663. Grazzi et
+al. 2024, arXiv:2411.12537. Dai et al. 2019, Transformer-XL, arXiv:1901.02860. Martens and Grosse
+2015, K-FAC, arXiv:1503.05671. Pagnoni et al. 2024, BLT, arXiv:2412.09871. Hwang, Wang and Gu
+2025, H-Net, arXiv:2507.07955. Geva et al. 2021, arXiv:2012.14913. Jaderberg et al. 2017,
+synthetic gradients, arXiv:1608.05343. Zeng et al. 2019, OWM, Nat. Mach. Intell. 1:364. Mahoney,
+enwik8, mattmahoney.net/dc/textdata.
