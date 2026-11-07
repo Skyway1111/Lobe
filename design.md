@@ -281,7 +281,7 @@ squares or written by the delta rule) given the same examples. One seed; ranges 
 |---|---|---|---|---|---|
 | combine, held-out pairs | 0.64 | 0.64 | 0.42 / 0.63 | 0.00 | 0.00 |
 | rename, one hop, renamed | 0.99 | 0.99 | 1.00 / 1.00 | 1.00 | 0.95 |
-| rename, two hops, trained / renamed symbols | 0.65 / 0.63 | 0.66 / 0.62 | 0.20 / 0.20 | 0.17 | 0.17 |
+| rename, two hops, renamed (trained symbols) | 0.63 (0.65) | 0.62 (0.66) | 0.20 (0.20) / 0.20 (0.21) | 0.17 | 0.16 (0.17) |
 | increment, 8 / 32 bits | 0.51 / 0.41 | 0.57 / 0.37 | 0.44 / 0.27 | 0.31 / 0.10 | 0.04 / 0.01 |
 | held-out rules, 8 / 32 bits | 0.59 / 0.36 | 0.62 / 0.38 | 0.59 / 0.13 | 0.43 / 0.18 | 0.41 / 0.20 |
 
