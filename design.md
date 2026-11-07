@@ -331,12 +331,14 @@ Each stage says what it should show. A miss is a diagnosis: find what falls shor
 works in its place.
 
 1. **Structure** (measured, section 8): not a lookup; depth composes in context; beta stays in
-   [0, 1]; counts belong to the rings.
+   [0, 1]; counts belong to the rings. Next: quaternion rings on S3 (section 10).
 2. **Two codes** (measured, section 2): 1.901 at half the private state, 1.871 at equal state.
 3. **Speed** (in progress, benchmarks.md): 27.5 to 17.9 ms a step eager, 14.0 compiled and 12.3
-   with two codes, against the transformer's 10.0 and 7.5. Chunks do not pay at 256 bytes (more,
-   smaller kernels); what remains is a fused sparse compartment kernel and product keys for the
-   slow code. Target: the transformer's step at 256 bytes.
+   with two codes, against the transformer's 10.0 and 7.5. Chunks do not pay at 256 bytes as
+   separate kernels (more, smaller launches); what remains is one fused kernel: sub-chunks of 64,
+   each sub-chunk's (I + diag(beta) A)^-1 by block substitution on tensor cores, F carried between
+   sub-chunks in the same kernel (DeltaNet's chunked form), with sparse keys; then product keys
+   for the slow code. Target: the transformer's step at 256 bytes.
 4. **Bits.** Section 3's front end in bits per byte, with the unit swap.
 5. **Scaling.** Section 7.
 6. **Images.** Two rings per scan, one turned by a column step and one by a row step; a
@@ -344,8 +346,10 @@ works in its place.
    alone, with old classes measured.
 7. **Agents.** Several seeds in the maze, where the LSTM leads and recall must earn its place;
    harder memory tasks; a real-time strategy environment, BroodWarBot's game.
-8. **Exact rings.** Integer state mod q, length curricula, ring selection: counts exact at any
-   length on every seed.
+8. **Exact rings.** Each ring's step fixed at 1/q of a turn for a bank of moduli (2, 3, 4, 5, ...)
+   and gated by the input to -1, 0 or +1 (straight-through), so a token that should not count adds
+   exactly nothing; the phase an integer mod q; length curricula: counts exact at any length on
+   every seed. Quaternion rings snapped to a finite group the same way.
 9. **Teachers in place of backprop after training.** The slow compartment keeps learning online
    from a local error (synthetic gradients, the dopamine neurons' role), with the usage-divided
    key tested as what protects the shared units.
@@ -355,14 +359,35 @@ works in its place.
 - Exact counting: parity drifts past 256 steps at any beta, and the fast compartments add drift
   to counts the rings alone keep exact (stage 8).
 - Non-abelian state: S3 is tracked past the training length by no variant, beta to 2 included.
+  One delta step a token is a rank-1 update with real eigenvalues (1, and 1 - beta along the
+  key): at beta 2 it reflects, which gives S3's transpositions, but a 3-cycle is a rotation by
+  2 pi / 3, with complex eigenvalues. Rings are abelian. The test: quaternion rings, each a unit
+  quaternion turned by the input, q_t = q_{t-1} exp(W x_t), non-commuting, a parallel prefix
+  product, read through its rotation matrix (sign-free); S3 is the triangle's rotation group in
+  SO(3).
 - Rules from examples: increment from two demonstrations at 0.41, half of what they determine.
 - Images trail the transformer by 1.8 points.
 - Recall costs text 0.1 bits; which compartments each domain needs.
 - Persistent memory forgets only by overwrite: whether that holds a long stream's knowledge, or a
-  decay gate is needed.
+  decay gate is needed. Use counts do not concentrate writes over a long stream (62k contiguous
+  bytes: the largest unit's share of a write 0.19-0.21 from 8k bytes on), so the counts need no
+  decay; a decay gate is Gated DeltaNet's mechanism and is judged against it (section 7).
+- Unit balance: in the enwik8 model's last layer one unit is active on 90% of steps and 94 of 512
+  under a tenth of their share (layers 0-2: none dead, the busiest 32 take 0.13-0.14 of
+  activity). The test: a threshold per unit that tracks its own rate toward k/N, as Kenyon cells'
+  excitability does (`learning/general.py`), outside the gradient.
+- More compartments: the fly's compartments share the Kenyon cells' axons and differ in their
+  teacher and output neuron, so more compartments are more value maps and rates over the one
+  code, as predict and recall are; not partitions of the code, which divide its capacity.
 - Oblique transitions' products are unbounded in principle, and nesting (brackets, stacks) is not
   regular: negative eigenvalues alone do not give it.
 - When a code is full: OWM's protected-edit cost ||r||^2 / ||q||^2 as the signal to grow N.
+
+Not taken: a phase-locking term (sin K phi) on the rings, which makes them nonlinear in their own
+state and no longer a parallel sum (fixed 1/q steps give exactness free); ring phases inside the
+code, which give one context different addresses at different positions and break induction
+(later layers see the phases through h); the code split into compartments of 32 with 4 active
+each, which cuts the fast memory's capacity eightfold.
 
 ## Sources
 Green et al. 2017, Nature 546:101. Lyu, Abbott and Maimon 2022, Nature 601:92. Lu et al. 2022,
