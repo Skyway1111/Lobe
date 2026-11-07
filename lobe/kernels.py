@@ -309,6 +309,66 @@ def lscan(a, b, x0=None):
 
 
 @triton.jit
+def _counts(
+    KI, KV, COUNTS, LAST, OUT, T, N, K: tl.constexpr, DECAY: tl.constexpr, BK: tl.constexpr
+):
+    b = tl.program_id(0).to(tl.int64)
+    j = tl.arange(0, BK)
+    for t in range(T):
+        off = (b * T + t) * K + j
+        idx = tl.load(KI + off, j < K, other=0)
+        val = tl.load(KV + off, j < K, other=0.0)
+        active = (j < K) & (val != 0)
+        count = tl.load(COUNTS + b * N + idx, j < K, other=0.0)
+        last = tl.load(LAST + b * N + idx, j < K, other=0)
+        count = count * tl.exp2((t + 1 - last) * tl.log2(DECAY)) + (val != 0).to(tl.float32)
+        tl.store(COUNTS + b * N + idx, count, active)
+        tl.store(LAST + b * N + idx, t + 1, active)
+        tl.store(OUT + off, tl.maximum(count, 1.0), j < K)
+        tl.debug_barrier()
+
+
+@torch.no_grad()
+def counts(ki, kv, N, decay, initial=None):
+    """n_t = decay n_{t-1} + 1[key_t != 0], read only at key_t's indices.
+
+    The GPU skips idle steps with decay**gap. Scratch is O(B N + B T K), not O(B T N).
+    Active indices must be distinct within a step. Returns selected counts floored at 1 and final n.
+    """
+    B, T, K = ki.shape
+    n = (
+        kv.new_zeros(B, N)
+        if initial is None
+        else initial.clone(memory_format=torch.contiguous_format)
+    )
+    if kv.is_cuda and kv.dtype == torch.float32:
+        last = torch.zeros((B, N), device=ki.device, dtype=torch.int32)
+        out = torch.empty_like(kv)
+        _counts[(B,)](
+            ki.contiguous(),
+            kv.contiguous(),
+            n,
+            last,
+            out,
+            T,
+            N,
+            K,
+            decay,
+            triton.next_power_of_2(K),
+            num_warps=1,
+        )
+        n.mul_(decay ** (T - last))
+    else:
+        selected = []
+        for t in range(T):
+            n = n * decay
+            n.scatter_add_(1, ki[:, t], (kv[:, t] != 0).to(kv.dtype))
+            selected.append(n.gather(1, ki[:, t]))
+        out = torch.stack(selected, 1).clamp_min(1.0)
+    return out, n
+
+
+@triton.jit
 def _delta_fwd(KI, KV, KH, RI, RV, U, BETA, FM, R, E, T, N, K, D,
                BK: tl.constexpr, BD: tl.constexpr, ND):  # fmt: skip
     """The delta rule with sparse keys, one sequence a program, step by step: F (N, D) in global
@@ -394,8 +454,8 @@ def _delta_bwd(KI, KV, KH, RI, RV, BETA, E, DR, FM, G, DKV, DKH, DRV, DU, DBETA,
 
 
 @triton.jit
-def _shift_fwd(KI, KV, RI, RV, U, BETA, FM, R, E, T, N, K, D,
-               BK: tl.constexpr, BD: tl.constexpr, ND):  # fmt: skip
+def _shift_fwd(KI, KV, KH, RI, RV, U, BETA, FM, R, E, T, N, K, D,
+               BK: tl.constexpr, BD: tl.constexpr, ND, SAME: tl.constexpr):  # fmt: skip
     """_delta_fwd when each key is the last read (k_t = q_{t-1}): the write's columns are the last
     read's, kept in registers, and its prediction is the last read; the next step's loads are
     issued before the barrier."""
@@ -415,7 +475,8 @@ def _shift_fwd(KI, KV, RI, RV, U, BETA, FM, R, E, T, N, K, D,
     beta = tl.load(BETA + b * T)
     for t in range(T):
         err = u - rp
-        tl.store(Fb + kc[:, None] * D + e[None, :], fk + kvc[:, None] * (beta * err)[None, :],
+        kh = kvc if SAME else tl.load(KH + (b * T + t) * K + j, mask=mj, other=0.0)
+        tl.store(Fb + kc[:, None] * D + e[None, :], fk + kh[:, None] * (beta * err)[None, :],
                  mask=m2)  # fmt: skip
         tn = tl.minimum(t + 1, T - 1)
         ri_n = tl.load(RI + (b * T + tn) * K + j, mask=mj, other=0).to(tl.int64)
@@ -432,8 +493,8 @@ def _shift_fwd(KI, KV, RI, RV, U, BETA, FM, R, E, T, N, K, D,
 
 
 @triton.jit
-def _shift_bwd(KI, KV, RI, RV, BETA, E, DR, FM, G, DKV, DRV, DU, DBETA, T, N, K, D,
-               BK: tl.constexpr, BD: tl.constexpr, ND):  # fmt: skip
+def _shift_bwd(KI, KV, KH, RI, RV, BETA, E, DR, FM, G, DKV, DKH, DRV, DU, DBETA, T, N, K, D,
+               BK: tl.constexpr, BD: tl.constexpr, ND, SAME: tl.constexpr):  # fmt: skip
     """Reverse of _shift_fwd: the columns a write undoes are the previous read's, so they carry in
     registers into that read's step; the next step's loads are issued before the barrier."""
     b, pd = tl.program_id(0).to(tl.int64), tl.program_id(1)
@@ -471,12 +532,17 @@ def _shift_bwd(KI, KV, RI, RV, BETA, E, DR, FM, G, DKV, DRV, DU, DBETA, T, N, K,
         tl.debug_barrier()
         gk = tl.load(Gb + ki[:, None] * D + e[None, :], mask=m2, other=0.0)
         fk = tl.load(Fb + ki[:, None] * D + e[None, :], mask=m2, other=0.0)
+        kh = tl.load(KH + row + j, mask=mj, other=0.0)
         delta = beta * err
-        dd = tl.sum(kv[:, None] * gk, 0)
+        dd = tl.sum(kh[:, None] * gk, 0)
         dpred = -beta * dd
-        fk = fk - kv[:, None] * delta[None, :]
-        tl.store(DKV + pd * B_T_K + row + j, tl.sum(gk * delta[None, :], 1) + tl.sum(fk * dpred[None, :], 1),
-                 mask=mj)  # fmt: skip
+        fk = fk - kh[:, None] * delta[None, :]
+        dkv, dkh = tl.sum(fk * dpred[None, :], 1), tl.sum(gk * delta[None, :], 1)
+        if SAME:
+            dkv += dkh
+        else:
+            tl.store(DKH + pd * B_T_K + row + j, dkh, mask=mj)
+        tl.store(DKV + pd * B_T_K + row + j, dkv, mask=mj)
         tl.store(DU + (b * T + t) * D + e, beta * dd, mask=me)
         tl.store(DBETA + pd * B_T + b * T + t, tl.sum(dd * err, 0))
         gk = gk + kv[:, None] * dpred[None, :]
@@ -498,7 +564,7 @@ class SparseDelta(torch.autograd.Function):
     @staticmethod
     def forward(ctx, ki, kv, ri, rv, u, beta, F0, shift, kh):
         B, T, K = ki.shape
-        ctx.shift = shift = shift and kh is None
+        ctx.shift = shift
         ctx.same = kh is None
         N, D = F0.shape[1], u.shape[-1]
         Fm = F0.clone()
@@ -508,7 +574,25 @@ class SparseDelta(torch.autograd.Function):
         BD = min(DBLOCK, triton.next_power_of_2(D))
         grid, kw = (B, triton.cdiv(D, BD)), dict(BK=triton.next_power_of_2(K), BD=BD, ND=B)
         if shift:
-            _shift_fwd[grid](ki, kv, ri, rv, u, beta, Fm, R, E, T, N, K, D, **kw, num_warps=WARPS)
+            _shift_fwd[grid](
+                ki,
+                kv,
+                kh,
+                ri,
+                rv,
+                u,
+                beta,
+                Fm,
+                R,
+                E,
+                T,
+                N,
+                K,
+                D,
+                SAME=ctx.same,
+                **kw,
+                num_warps=WARPS,
+            )
         else:
             _delta_fwd[grid](ki, kv, kh, ri, rv, u, beta, Fm, R, E, T, N, K, D, **kw,
                              num_warps=WARPS)  # fmt: skip
@@ -529,9 +613,11 @@ class SparseDelta(torch.autograd.Function):
         du, dbeta = torch.empty_like(E), beta.new_empty(nb, *beta.shape)
         dR = dR.contiguous()
         if ctx.shift:
-            _shift_bwd[grid](ki, kv, ri, rv, beta, E, dR, Fw, G, dkv, drv, du, dbeta, T, N, K, D,
-                             **kw)  # fmt: skip
-            dkh = None
+            dkh = None if ctx.same else kv.new_empty(nb, *kv.shape)
+            _shift_bwd[grid](ki, kv, kh, ri, rv, beta, E, dR, Fw, G, dkv, dkh, drv, du, dbeta,
+                             T, N, K, D, SAME=ctx.same, **kw)  # fmt: skip
+            if dkh is not None:
+                dkh = dkh.sum(0)
         else:
             dkh = kv.new_empty(nb, *kv.shape)
             _delta_bwd[grid](ki, kv, kh, ri, rv, beta, E, dR, Fw, G, dkv, dkh, drv, du, dbeta, T,

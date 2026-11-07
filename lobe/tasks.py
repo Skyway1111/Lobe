@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import torch
 import torch.nn.functional as F
-from torch.utils._pytree import tree_map
+from torch.utils._pytree import tree_flatten, tree_map
 
 from learn2fly.lobe.layer import Net, cosine, params
 
@@ -47,6 +47,7 @@ FLAGS = {
     "q8": {"quats": 8},
     "r8": {"rings": 8},
     "raw": {"raw": True},
+    "square": {"square": True},
     "latch": {"latch": True},
     "bidir": {"bidir": True},
     "nohash": {"hash": False},
@@ -334,6 +335,57 @@ class Maze:
 ENVS = {"maze": (Maze, 14, 4, 300, 100, 0.95), "cartpole": (CartPole, 2, 2, 200, 200, 0.99)}
 
 
+class Actor:
+    """Replay a fixed-size Lobe step. The first step initializes each episode eagerly.
+    Captured kernels read the same weights the optimizer updates between episodes."""
+
+    @torch.no_grad()
+    def __init__(self, net, example):
+        self.net = net
+        self.graph = None
+        self.reset()
+        if not example.is_cuda or any(layer.quats or layer.bregs for layer in net.layers):
+            return  # these paths copy CPU tables and cannot be captured
+        self.input = torch.empty_strided(
+            example.shape, example.stride(), device=example.device, dtype=example.dtype
+        ).copy_(example)
+        _, self.state = net(self.input, [()] * len(net.layers))
+        self.buffers = self.tensors(self.state)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            for _ in range(3):
+                net(self.input, self.state)
+        torch.cuda.current_stream().wait_stream(stream)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            self.output, state = net(self.input, self.state)
+            for dest, src in zip(self.buffers, self.tensors(state), strict=True):
+                dest.copy_(src)
+
+    @staticmethod
+    def tensors(state):
+        return [t for t in tree_flatten(state)[0] if isinstance(t, torch.Tensor)]
+
+    def reset(self):
+        self.first = True
+
+    @torch.no_grad()
+    def __call__(self, x):
+        if self.first or self.graph is None:
+            output, state = self.net(x, [()] * len(self.net.layers) if self.first else self.state)
+            if self.graph is None:
+                self.state = state
+            else:
+                for dest, src in zip(self.buffers, self.tensors(state), strict=True):
+                    dest.copy_(src)
+            self.first = False
+            return output
+        self.input.copy_(x)
+        self.graph.replay()
+        return self.output
+
+
 def agent(names, env="maze", envs=256, d=64, layers=2, seed=0):
     """Actor-critic; each step reads the observation, last action and last reward."""
     Env, n_obs, n_act, iters, T, gamma = ENVS[env]
@@ -343,6 +395,9 @@ def agent(names, env="maze", envs=256, d=64, layers=2, seed=0):
         width = n_obs + n_act + 1
         net = Net(kind, width, n_act + 1, d=d, layers=layers, tokens=False, **kw).to(DEV)
         opt = torch.optim.Adam(net.parameters(), 1e-3)
+        actor = (
+            Actor(net, torch.zeros(envs, T, width, device=DEV)[:, :1]) if kind == "lobe" else None
+        )
         t0, curve = time.time(), []
         for it in range(iters):
             e = Env(envs)
@@ -350,26 +405,30 @@ def agent(names, env="maze", envs=256, d=64, layers=2, seed=0):
             acts = torch.zeros(envs, T, dtype=torch.long, device=DEV)
             rew, live = torch.zeros(envs, T, device=DEV), torch.zeros(envs, T, device=DEV)
             prev = torch.zeros(envs, n_act + 1, device=DEV)
-            states = [()] * layers if kind == "lobe" else None  # the Lobe steps on its state
+            if actor is not None:
+                actor.reset()
             with torch.no_grad():
                 for t in range(T):
                     obs[:, t] = torch.cat([e.obs(), prev], 1)
                     live[:, t] = e.alive.float()
-                    if states is None:
+                    if actor is None:
                         o = net(obs[:, : t + 1])[0]
                     else:
-                        o, states = net(obs[:, t : t + 1], states)
-                    a = torch.distributions.Categorical(logits=o[:, -1, :n_act]).sample()
+                        o = actor(obs[:, t : t + 1])
+                    a = torch.distributions.Categorical(
+                        logits=o[:, -1, :n_act], validate_args=False
+                    ).sample()
                     acts[:, t], rew[:, t] = a, e.step(a)
                     prev = torch.cat([F.one_hot(a, n_act).float(), rew[:, t, None]], 1)
-                    if not e.alive.any():
+                    if env == "cartpole" and not e.alive.any():
                         break
             ret, g = torch.zeros_like(rew), torch.zeros(envs, device=DEV)
             for t in reversed(range(T)):
                 g = rew[:, t] + gamma * g
                 ret[:, t] = g
             out = net(obs)[0]
-            dist, v = torch.distributions.Categorical(logits=out[..., :n_act]), out[..., n_act]
+            dist = torch.distributions.Categorical(logits=out[..., :n_act], validate_args=False)
+            v = out[..., n_act]
             adv = (ret - v).detach()
             adv = (adv - adv[live > 0].mean()) / (adv[live > 0].std() + 1e-6)
             loss = (-(dist.log_prob(acts) * adv * live).sum() + 0.5 * (((ret - v) / 20) ** 2 * live).sum()

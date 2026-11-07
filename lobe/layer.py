@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from learn2fly.lobe.kernels import kth, lscan, qmul, scan, sparse_delta, top
+from learn2fly.lobe.kernels import counts, kth, lscan, qmul, scan, sparse_delta, top
 
 
 def full(t: torch.Tensor) -> torch.Tensor:
@@ -42,20 +42,23 @@ class Lobe(nn.Module):
     codes). latch: a gated integrator beside the compartments, with read gates on it and on the
     fast read. hash False: no fast compartment (the latch alone). exact: quaternion rings snap to
     2I. bits: the codes' selection resolution. forget: use counts, forgotten at that rate, divide
-    the write vector. bregs: Boolean registers."""
+    the write vector. bregs: Boolean registers. square: square the slow code's activations."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
                  conv=4, raw=False, latch=False, hash=True, exact=False, bits=32, forget=None,
-                 bregs=0):  # fmt: skip
+                 bregs=0, square=False):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
         self.k = k or max(1, self.N // 16)
         self.fast_k = fast_k or (max(1, fast_N // 16) if fast_N else self.k)
         self.modes, self.usage, self.rings, self.beta_max = tuple(modes), usage, rings, beta_max
+        if not hash:
+            self.modes = self.modes[:1] if latch else ()
         self.quats, self.raw, self.latch, self.hash, self.bits = quats, raw, latch, hash, bits
         self.forget, self.bregs = forget, bregs
+        self.square = square
         if bregs:  # Boolean registers: each step one of s, 1 - s, 0, 1 (straight-through)
             self.W_bs = nn.Linear(d, 4 * bregs)
             self.W_br = nn.Linear(bregs, d, bias=False)
@@ -72,10 +75,12 @@ class Lobe(nn.Module):
             with torch.no_grad():  # time constants log-uniform over 1 to 256 steps at the start
                 gate = torch.logspace(0, -math.log10(256), dv)
                 self.W_g.bias.copy_(torch.logit(gate.clamp(1e-4, 1 - 1e-4)))
-        self.W_q = nn.Linear(d, fast_N or self.N) if "recall" in self.modes else None
+        self.W_q = nn.Linear(d, fast_N or self.N) if hash and "recall" in self.modes else None
         self.W_u = nn.ModuleDict({m: nn.Linear(d, dv, bias=False) for m in self.modes})
         self.W_b = nn.ModuleDict({m: nn.Linear(d, 1) for m in self.modes} if hash else {})
-        self.W_m = nn.ModuleDict({m: nn.Linear(dv, d, bias=False) for m in self.modes})
+        self.W_m = nn.ModuleDict(
+            {m: nn.Linear(dv, d, bias=False) for m in self.modes} if hash else {}
+        )
         self.exact = exact  # quaternion rings snap to the binary icosahedral group
         if rings:
             self.W_th = nn.Linear(d, rings)
@@ -91,7 +96,7 @@ class Lobe(nn.Module):
                     self.W_r.weight.mul_(0.01)
                     self.W_om.weight.mul_(0.01)  # turns start near the identity
                     self.W_om.bias.mul_(0.01)
-                if "recall" in self.modes:
+                if hash and "recall" in self.modes:
                     self.W_m["recall"].weight.mul_(0.01)
 
     def compartment(self, mode, f, q, N, x, st):  # noqa: PLR0913
@@ -118,22 +123,20 @@ class Lobe(nn.Module):
         beta = full(self.beta_max * torch.sigmoid(self.W_b[mode](x)))
         F0 = st[0] if st else None
         n0 = st[1] if st else None
+        kh = None
+        if self.forget:
+            n, n0 = counts(ki, kv, N, self.forget, n0)
+            kw = kv / n
+            kh = kw / (kv * kw).sum(-1, keepdim=True).clamp_min(1e-12)
         if (not self.usage or self.forget) and fv.is_cuda and fv.dtype == torch.float32:
             if F0 is None:
                 F0 = fv.new_zeros(B, N, u.shape[-1])
-            kh = None
-            if self.forget:  # use counts forgotten at rate 1 - forget, this step's use included:
-                # the write vector leans on the less-used units and still meets the key at 1
-                with torch.no_grad():
-                    lam = torch.full((B, T, N), self.forget, device=kv.device)
-                    n = lscan(lam, dense(ki, (kv != 0).to(kv.dtype), N), n0)
-                    n0, n = n[:, -1], n.gather(-1, ki).clamp_min(1.0)
-                kw = kv / n
-                kh = kw / (kv * kw).sum(-1, keepdim=True).clamp_min(1e-12)
             R, Fm = sparse_delta(ki, kv, ri, rv, full(u), beta, F0, shift=mode == "predict", kh=kh)
         else:
             key, read = dense(ki, kv, N), dense(ri, rv, N)
-            if self.usage:  # use counts so far, this step's included, at each active unit
+            if kh is not None:
+                khat = dense(ki, kh, N)
+            elif self.usage:  # use counts so far, this step's included, at each active unit
                 n0 = key.new_zeros(B, N) if n0 is None else n0
                 with torch.no_grad():
                     cum = key.new_zeros(B, T, N).scatter_(-1, ki, (kv > 0).to(key.dtype)).cumsum(1)
@@ -172,7 +175,7 @@ class Lobe(nn.Module):
         else:
             ci = code(self.W_e(x), self.k, not (self.raw and fast_raw), bits=self.bits)
             c = dense(*ci, self.N)
-        out = self.slow(c)
+        out = self.slow(c.square() if self.square else c)
         f = q = Nf = None
         if nm and self.hash:
             f = ci if self.W_f is None else code(self.W_f(x), self.fast_k, bits=self.bits)

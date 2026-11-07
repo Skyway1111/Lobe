@@ -4,11 +4,12 @@ The general learner after `learning/general.py`. The bar: a unit built from the 
 that reads raw bits; serves an image classifier, a reinforcement-learned game agent and a text
 generator; scales; generalizes by structure rather than by lookup; keeps learning after training;
 and reaches a given quality in less training time than a typical transformer at every size of a
-declared range (section 7). At 860k parameters on bytes it learns enwik8 to 1.632 bits a byte
-with its memory carried and 1.796 in independent 256-byte windows, against a tuned transformer's
-1.895 in those windows; it passes the transformer's final loss at step 730 of 2,500, and a
-compiled training step takes 6.69 ms against the transformer's 7.07. At 13M parameters (d 512) it
-reads 1.629 reset and 1.466 carried against the tuned transformer's 1.698. Bits are untested. This document holds the measured layer and what training builds in it (section 1), the
+declared range (section 7). At 827k parameters on bytes, a dense squared slow code learns enwik8
+to 1.620 bits a byte with memory carried and 1.779 in independent 256-byte windows, averaged over
+five seeds. The sparse rectified slow code at the same size reads 1.633 and 1.795. The tuned
+859k transformer reads 1.895 in those windows. At 12.6M parameters, d 512, the dense squared
+layer reads 1.605 reset and 1.445 carried against the tuned transformer's 1.698, on one seed.
+Bits are untested. This document holds the measured layer and what training builds in it (section 1), the
 two codes (section 2), the measurements, and the build order. The code is `learn2fly/lobe/`:
 `layer.py` the layer and its comparators (Transformer-XL is `xl256`), `kernels.py` its GPU
 kernels, `tasks.py` the runs of section 5, `structure.py` section 8's tests.
@@ -20,7 +21,7 @@ Kenyon-cell code addresses output synapses that dopamine neurons write in one sh
 by compartment, each compartment with its own rule. The central complex computes: heading is a
 bump's phase on the EPG ring, PEN neurons rotate it by angular velocity (Green 2017), and PFN
 and hDelta neurons add vectors as sinusoids (Lyu 2022; Lu 2022). A Lobe layer is both around two
-sparse codes. On the residual stream h (B, T, d), with x = LN(h) plus a causal width-4 depthwise
+learned codes. On the residual stream h (B, T, d), with x = LN(h) plus a causal width-4 depthwise
 convolution:
 
     c_t = relu(top-k(W_e x_t))                      slow code: N units, k = N/16, unnormalized
@@ -37,11 +38,14 @@ convolution:
   length, so the delta rule's write vector is the key itself. Where a sequence binds many items
   in context (section 8) the write vector divides the key by each unit's use count, forgotten at
   1% a step and rescaled to meet the key at 1: diagonal recursive least squares with forgetting,
-  which steers a write onto the less-used units (`forget`; text 1.635 against 1.633, neutral). On
-  the GPU it runs step by step
+  which steers a write onto the less-used units (`forget`; text 1.635 against 1.633, neutral).
+  Each unit's next use applies `decay**gap` to skip idle steps. Counts allocate
+  O(B N_f + B T k) scratch, not O(B T N_f). The CPU uses the same forgetting rule.
+  On the GPU the memory runs step by step
   (`kernels.sparse_delta`): a step gathers and scatters the 8 columns its key and read select, so
   its cost is independent of N_f, and with the key the last read, the write's prediction is the
-  last read. The backward walks back from F_T, undoing each write. Recall (key f_t, read a query
+  last read, including when use counts change the write vector. The backward walks back from
+  F_T, undoing each write. Recall (key f_t, read a query
   code) is the same kernel. In text the compartment sits in the upper half of the stack only.
 - **Latch.** What training built for itself out of the fast compartment (below), given its own
   gate a value dimension, its own output map and a read gate, as the fast read has; a parallel
@@ -67,6 +71,49 @@ convolution:
   the projections and gates, and 3 k d for the fast state; a transformer block costs 12 d^2 + 2 T
   d. Decoding, a compartment reads and writes only the k columns of F its keys select, whatever
   N_f and the context.
+
+**Dense squared slow code.** In the two-code layer, `raw=True, square=True, k>=N` replaces the slow code with
+`relu(W_e x)^2`. Each active feature is quadratic in x, with no extra projection or parameters.
+The dense matrix products already visit every slow weight, so removing top-k saves selection
+work. The fast code stays sparse. This follows Primer's squared rectifier, tested here beside
+the Lobe's latch and sparse memory. The text model has 827,144 parameters. Latch-only layers
+allocate neither fast readout weights nor recall queries.
+
+Five paired seeds, 2,500 steps at 0.012, identical draws and initialization within each pair.
+Section 5 holds validation results. On the untouched evaluation split:
+
+| slow code | held-out reset | held-out carried |
+|---|---|---|
+| sparse rectified | 1.7442 | 1.5771 |
+| dense squared | 1.7294 | 1.5652 |
+
+Held-out means the final million enwik8 bytes, excluded from candidate selection. Every seed
+improves. The paired 95% t interval for the carried reduction is 0.00993 to 0.01395 bits per byte,
+and 0.01268 to 0.01694 reset. These intervals describe seed variation on this fixed corpus.
+The initial one-seed screen also tried sparse squared features, 1.6235 carried, squared fast
+keys, 1.6296, and native Muon on hidden matrices, 1.6061, against 1.6280 for AdamW. Muon's run
+took 77 s against about 31 s for the other warmed trials, so it is not the default. No optimizer
+implementation or new dependency is added. Halving the dense squared slow width to 224 gives
+596,872 parameters and costs 0.043 bits carried on seed 0. Width 384 gives 761,352 parameters
+and 1.631 carried, near the full sparse baseline. The full width stays for quality.
+
+This activation is optional. In three paired seeds, held-out composition rises from
+0.859-0.909 to 0.920-0.943, and MNIST improves on every seed. Renamed two-hop reasoning is
+neutral, 0.628 versus 0.627 mean. Long increment is mixed, 0.322 versus 0.303 mean at 32 bits.
+Sparse squared features give 0.335 there but hurt other rule rows. One dense squared modulo-5
+seed fails, 0.54 at length 1,024, where all three sparse baselines are exact. Parity and S3
+remain exact on all three dense squared seeds. Keep the sparse rectifier for counting and
+rules. The text activation is not a universal replacement.
+
+A separate dihedral-ring prototype stores an orientation sign and an integer phase modulo 210,
+with no element table. At 16 rings it saves 12,320 parameters across two layers against 2I.
+One seed reaches 1.00 on modulo 5, but only 0.997 parity, 0.989 S3 and 0.988 modulo 7 at length
+1,024. It is not included in the module. Smaller periods and learned subgroup selection are untried.
+
+Reproduce the text candidate with
+`python -m learn2fly.lobe.tasks text lobe-predict+f256+fk8+r0+raw+uniform+latch+h2+b16+n448+square+kall+carry --data enwik8 --lr 0.012 --seed 0`.
+Seeds 0 to 4 form the paired comparison. Omit `+square+kall` for its baseline. Raw trial results
+and checkpoints are in `data/lobe/research-nov7/`.
 
 **What training builds.** The earlier layer (one normalized code, usage-divided keys, the fast
 compartment in every layer, 1.768 carried) was taken apart on enwik8's validation. Its fast code
@@ -199,7 +246,7 @@ d 64 with 2.
 independent 256-byte windows. Carried: trained on 64 streams of 8 consecutive chunks, validation
 read as 16 contiguous streams with every carried state kept.
 
-Each model at its best learning rate, each pushed until it fell; the Lobe is section 1's text
+The comparators use their best measured learning rates. The Lobe is section 1's text
 layer: predict only, the fast compartment (N_f 256, 8 active) in layers 2-3, the latch in every
 layer, the slow code 448 wide, no rings.
 
@@ -208,9 +255,10 @@ layer, the slow code 448 wide, no rings.
 | transformer | 1.2e-2 to 2.4e-2 | 859k | | 1.894-1.895 | |
 | Transformer-XL, cache 256 | 1.2e-2 | 859k | 262,144 | 1.981 | 1.929 |
 | the earlier Lobe | 8e-3 to 1.2e-2 | 860k | 134,656 | 1.908-1.919 | 1.768 |
-| Lobe, 2 seeds | 1.2e-2 | 860k | 67,616 | 1.796 | 1.632-1.633 |
+| Lobe, sparse rectified, 5 seeds | 1.2e-2 | 827k | 67,616 | 1.795 | 1.633 |
+| Lobe, dense squared, 5 seeds | 1.2e-2 | 827k | 67,616 | 1.779 | 1.620 |
 
-At equal steps:
+Representative sparse-path learning curves at equal steps:
 
 | steps | 100 | 250 | 500 | 1,000 | 1,500 | 2,000 | 2,500 |
 |---|---|---|---|---|---|---|---|
@@ -218,18 +266,19 @@ At equal steps:
 | Transformer-XL, carried | 3.494 | 2.899 | 2.501 | 2.228 | 2.091 | 1.975 | 1.929 |
 | Lobe, carried | 2.584 | 2.143 | 1.959 | 1.822 | 1.738 | 1.660 | 1.633 |
 
-Reset, in the transformer's own 256-byte windows, the Lobe leads by 0.099 bits; carried it leads
-by 0.262 at a quarter of Transformer-XL's state, passing the transformer's final loss at about
-step 730: 3.4 times fewer bytes and 3.6 times less compiled time (6.69 against 7.07 ms a step). Within a window the transformer gains nothing past 64 bytes (positions 128-256: 1.859);
+Reset, in the transformer's own 256-byte windows, the dense squared Lobe leads by 0.116 bits.
+Carried it leads by 0.275, at a quarter of Transformer-XL's state. The sparse-path curve passes
+the transformer's final loss at about step 730, 3.4 times fewer bytes. The dense path's crossing
+step is unmeasured. Within a window the transformer gains nothing past 64 bytes (positions 128-256: 1.859);
 the earlier Lobe read 1.769 at every position of a window, carried, so its memory lead was not
 the window's start. Transformer-XL trained on consecutive chunks does worse than the transformer
 on random windows. Recall costs text 0.1 bits (the earlier layer, at 2e-3, N 320).
 
-**Two sizes.** The same layer at d 512 (13.1M parameters, the slow code 2,048 wide) against the
-transformer at d 512 (12.9M), 2,500 steps, each at its best of the rates tried: the Lobe 1.629
-reset and 1.466-1.467 carried at 3e-3 and 6e-3; the transformer 1.698 at 2e-3 (1e-3: 1.774, 3e-3:
-1.755, 6e-3: 2.046). The reset lead is 0.099 bits at 860k and 0.069 at 13M, the carried lead 0.26
-and 0.23: two points of section 7's range, not yet a law.
+**Two sizes.** At d 512, 12,613,384 parameters and a slow width of 2,048, the paired comparison
+at 3e-3 gives sparse reset 1.6237 and carried 1.4602, dense squared 1.6048 and 1.4445. This is
+one seed at 2,500 steps. The 12.9M transformer reads 1.698 at its best measured rate, 2e-3.
+Its other rates give 1.774 at 1e-3, 1.755 at 3e-3, and 2.046 at 6e-3. These are two sizes,
+not a scaling law or an independent learning-rate search for the dense squared path.
 
 **Trials.** Section 1's table holds the current layer's. On the earlier two-code layer at 2e-3
 (1.901 carried), choices the current layer keeps: no phase rings 1.829 (rings 4 of 16: 1.846);
@@ -247,10 +296,11 @@ Untried: its learning rates above 1.2e-2; the convolution wider than 4; weight d
 batch for either model; a fast compartment in more layers of a deeper stack.
 
 **Learning after training.** A validation passage, 4 others (1,024 bytes), the passage again, 64
-times, carried: the first reading 1.738; the repeat with memory reset 1.738, carried 1.575; the
-passages between, reset 1.794, carried 1.881 (the earlier Lobe: 1.881, 1.710; 1.913 and 1.955).
+times, five-seed means: sparse first reading 1.739, repeat carried 1.572, passages between
+reset 1.791 and carried 1.883. Dense squared reads 1.724, 1.570, 1.777 and 1.870 respectively.
+The repeat improvement is mixed across seeds. The context-switch penalty stays near 0.093 bits.
 The memory relearns a passage from one reading, with no gradient, across 1,024 intervening
-bytes; spliced unrelated passages cost it 0.087 bits against its own reset, a context switch
+bytes; spliced unrelated passages cost it about 0.093 bits against its own reset, a context switch
 training never shows (streams that jump elsewhere at a chunk with p 0.25 cut the cost to 0.059
 and cost contiguous text 0.02). Resetting the latch and convolution at the splices while keeping
 F (the passages' boundaries given) halves the cost and improves the repeat (outside reviews, two
@@ -258,12 +308,13 @@ checkpoints): what survives a switch is part knowledge, part stale dynamics. Thi
 with its memory reset degrades when read with it carried: learning after training has to be
 trained.
 
-**Images: MNIST** as 49 patches, 3 epochs; 2 seeds.
+**Images: MNIST** as 49 patches, 3 epochs. Three paired seeds for the causal Lobe paths.
 
 | model | parameters | test accuracy |
 |---|---|---|
 | transformer, bidirectional, mean of steps | 202k | 0.9805-0.9813 |
-| Lobe, causal, last step | 203k | 0.9855-0.9858 |
+| Lobe, sparse rectified, causal, last step | 203k | 0.9851-0.9876 |
+| Lobe, dense squared, causal, last step | 203k | 0.9862-0.9884 |
 | Lobe, odd layers backward, mean of steps | 203k | 0.9844-0.9868 |
 | earlier Lobe, causal, last step | 281k | 0.963 |
 
@@ -279,12 +330,19 @@ moves every episode; reaching it pays 1 and drops the agent on a random cell; 10
 
 | agent | parameters | CartPole, steps survived of 200 | water maze, goals an episode |
 |---|---|---|---|
-| Lobe | 101-102k | 180.0-183.9 | 8.48-9.33 |
+| Lobe, sparse rectified | 101-102k | 180.53-182.46 | 8.45-11.61 |
+| Lobe, dense squared | 101-102k | 178.48-184.18 | 8.20-10.48 |
 | LSTM | 67-69k | 180.5-183.4 | 5.37-5.63 |
 | transformer | 101k | 180 | 4.99 |
 | earlier Lobe | 140k | 181 | 4.75 (5.43 with recall's readout at full scale) |
 
-3 seeds for the Lobe and the LSTM. The Lobe is the MNIST layer at 2 layers, predict only: the
+Three paired seeds give sparse and dense squared means of 181.60 and 180.71 in CartPole,
+and 10.08 and 9.63 in the maze. Dense squared is not adopted for agents. `tasks.Actor` captures
+the recurrent step in a CUDA graph, retaining input strides so TF32 reads match eager execution.
+The first step initializes each episode eagerly. Captured kernels read updated weights between
+episodes. Full-batch logits match exactly in both fp32 and TF32, including after weight changes.
+
+Three seeds for the LSTM. The Lobe is the MNIST layer at 2 layers, predict only: the
 latch holds where the goal was. Without its own output map and the fast read's gate the maze read
 7.88-8.94; without the latch's read gate 9.80 (one seed) and 177.7-182.8 at CartPole; a read gate
 starting open does not help (7.18). The Lobe acts a step at a time on its carried state, which
@@ -460,13 +518,14 @@ works in its place.
 2. **Two codes** (measured, section 2): 1.901 at half the private state, 1.871 at equal state.
 3. **Speed** (measured, benchmarks.md): the sparse delta kernel steps k columns of F at a time
    (0.42 ms a layer, forward and backward, against the chunked solve's 1.76); the slow code kept
-   in place by its k-th value; the text layer's compiled step 6.69 ms against the transformer's
-   7.07 at equal parameters; eager 7-13% slower at d 256 to 1,024 (the latch's own map, a d x d
-   product a layer; runs vary 5-10%). Product keys make the slow code 26% faster than the
+   in place by its k-th value, or dense and squared on text. The dense squared text step is
+   6.45 ms compiled against the transformer's 7.27, with fewer parameters. Eager steps remain
+   7-12% slower at d 512 and 1,024. Event-based counts remove O(B T N_f) scratch, and captured
+   actor steps are 12.5 times faster at the measured batch. Product keys make the slow code 26% faster than the
    transformer at d 1,024 and cost 0.05 bits at d 128 and 512, so the dense code stays. Next: the
    full-bank copies (F cloned each call) before N_f grows.
 4. **Bits.** Section 3's front end in bits per byte, with the unit swap.
-5. **Scaling** (two points, section 5): the lead holds from 860k to 13M (reset 0.099 and 0.069).
+5. **Scaling** (two points, section 5): the dense squared reset lead is 0.116 at 827k and 0.093 at 12.6M.
    Next: 0.1M and 100M, with Gated DeltaNet, RWKV-7 and Sparse Delta Memory beside the
    transformer, each tuned at an equal trial count.
 6. **Images.** Two rings per scan, one turned by a column step and one by a row step; CIFAR-10;
@@ -525,3 +584,4 @@ al. 2024, arXiv:2411.12537. Dai et al. 2019, Transformer-XL, arXiv:1901.02860. M
 synthetic gradients, arXiv:1608.05343. Zeng et al. 2019, OWM, Nat. Mach. Intell. 1:364. Mahoney,
 enwik8, mattmahoney.net/dc/textdata. Cabannes et al. 2026, Sparse Delta Memory, arXiv:2607.07386.
 Siems et al. 2025, DeltaProduct, arXiv:2502.10297.
+So et al. 2021, Primer, [arXiv:2109.08668](https://arxiv.org/abs/2109.08668).
