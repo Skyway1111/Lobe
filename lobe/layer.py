@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from learn2fly.lobe.kernels import counts, kth, lscan, qmul, scan, sparse_delta, top
+from lobe.kernels import counts, kth, lscan, qmul, scan, sparse_delta, top
 
 
 def full(t: torch.Tensor) -> torch.Tensor:

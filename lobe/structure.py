@@ -23,7 +23,7 @@ least squares or written by the delta rule) given the same examples.
   the held-out rules. `search`, every rule consistent with the demonstrations by majority, says
   what two demonstrations determine.
 
-    python -m learn2fly.lobe.structure [test ...] [--learners ...] [--seeds 3]
+    python -m lobe.structure [test ...] [--learners ...] [--seeds 3]
 """
 
 # ruff: noqa: T201 - the printed tables are the report
@@ -40,7 +40,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from learn2fly.lobe.layer import Net, cosine, params
+from lobe.layer import Net, cosine, params
 
 DEV = "cuda"
 D, LAYERS, BATCH, LR = 64, 2, 128, 3e-3
@@ -103,7 +103,7 @@ def pm(b):
 
 def make(learner, inp, out, tokens):
     """A learner by name; a Lobe's name may add `tasks.FLAGS` after +, as in lobe2+fgate."""
-    from learn2fly.lobe.tasks import FLAGS  # noqa: PLC0415 - tasks imports this module's peers
+    from lobe.tasks import FLAGS  # noqa: PLC0415 - tasks imports this module's peers
 
     base, *flags = learner.split("+")
     kw, d = LEARNERS[base], 80 if base.endswith("d80") else D

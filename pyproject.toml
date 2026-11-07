@@ -1,0 +1,3 @@
+[tool.ruff]
+line-length = 100  # the house width; ruff format without this reflows at 88
+extend-exclude = ["data"]  # throwaway scripts beside the data they edit

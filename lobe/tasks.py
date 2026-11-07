@@ -1,9 +1,9 @@
 """The Lobe against its comparators on text, images and game agents (design.md section 5).
 
-    python -m learn2fly.lobe.tasks text --data enwik8 lobe-predict+carry transformer
-    python -m learn2fly.lobe.tasks persist --data enwik8 lobe-predict+carry
-    python -m learn2fly.lobe.tasks mnist lobe transformer
-    python -m learn2fly.lobe.tasks maze lobe lstm transformer
+    python -m lobe.tasks text --data enwik8 lobe-predict+carry transformer
+    python -m lobe.tasks persist --data enwik8 lobe-predict+carry
+    python -m lobe.tasks mnist lobe transformer
+    python -m lobe.tasks maze lobe lstm transformer
 
 A learner is a kind and flags, `lobe-predict+carry`: FLAGS name the layer's options, `carry`
 trains on consecutive chunks with every state kept, `xl256` is Transformer-XL with that cache.
@@ -24,10 +24,10 @@ import torch
 import torch.nn.functional as F
 from torch.utils._pytree import tree_flatten, tree_map
 
-from learn2fly.lobe.layer import Net, cosine, params
+from lobe.layer import Net, cosine, params
 
 DEV = "cuda"
-DATA = Path("data/lobe")
+DATA = Path("data")
 AMP = False  # bf16 autocast: projections and products in bf16; codes, solve and turns in fp32
 
 

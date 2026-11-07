@@ -1,18 +1,17 @@
 # Lobe: one learning unit from raw bits
 
-The general learner after `learning/general.py`. The bar: a unit built from the fly's circuits
-that reads raw bits; serves an image classifier, a reinforcement-learned game agent and a text
-generator; scales; generalizes by structure rather than by lookup; keeps learning after training;
-and reaches a given quality in less training time than a typical transformer at every size of a
-declared range (section 7). At 827k parameters on bytes, a dense squared slow code learns enwik8
-to 1.620 bits a byte with memory carried and 1.779 in independent 256-byte windows, averaged over
-five seeds. The sparse rectified slow code at the same size reads 1.633 and 1.795. The tuned
-859k transformer reads 1.895 in those windows. At 12.6M parameters, d 512, the dense squared
-layer reads 1.605 reset and 1.445 carried against the tuned transformer's 1.698, on one seed.
-Bits are untested. This document holds the measured layer and what training builds in it (section 1), the
-two codes (section 2), the measurements, and the build order. The code is `learn2fly/lobe/`:
-`layer.py` the layer and its comparators (Transformer-XL is `xl256`), `kernels.py` its GPU
-kernels, `tasks.py` the runs of section 5, `structure.py` section 8's tests.
+The general learner after Learn2Fly-Connectome's `learn2fly/learning/general.py`. The bar: a unit
+built from the fly's circuits that reads raw bits; serves an image classifier, a
+reinforcement-learned game agent and a text generator; scales; generalizes by structure rather than
+by lookup; keeps learning after training; and reaches a given quality in less training time than a
+typical transformer at every size of a declared range (section 7). At 827k parameters on bytes, a
+dense squared slow code learns enwik8 to 1.620 bits a byte with memory carried and 1.779 in
+independent 256-byte windows, averaged over five seeds. The sparse rectified slow code at the same
+size reads 1.633 and 1.795. The tuned 859k transformer reads 1.895 in those windows. At 12.6M
+parameters, d 512, the dense squared layer reads 1.605 reset and 1.445 carried against the tuned
+transformer's 1.698, on one seed. Bits are untested. This document holds the measured layer and what
+training builds in it (section 1), the two codes (section 2), the measurements, and the build order.
+The code: [architecture.md](architecture.md).
 
 ## 1. The layer (measured)
 
@@ -111,9 +110,9 @@ One seed reaches 1.00 on modulo 5, but only 0.997 parity, 0.989 S3 and 0.988 mod
 1,024. It is not included in the module. Smaller periods and learned subgroup selection are untried.
 
 Reproduce the text candidate with
-`python -m learn2fly.lobe.tasks text lobe-predict+f256+fk8+r0+raw+uniform+latch+h2+b16+n448+square+kall+carry --data enwik8 --lr 0.012 --seed 0`.
+`python -m lobe.tasks text lobe-predict+f256+fk8+r0+raw+uniform+latch+h2+b16+n448+square+kall+carry --data enwik8 --lr 0.012 --seed 0`.
 Seeds 0 to 4 form the paired comparison. Omit `+square+kall` for its baseline. Raw trial results
-and checkpoints are in `data/lobe/research-nov7/`.
+and checkpoints are in `data/research-nov7/`.
 
 **What training builds.** The earlier layer (one normalized code, usage-divided keys, the fast
 compartment in every layer, 1.768 carried) was taken apart on enwik8's validation. Its fast code
@@ -407,7 +406,7 @@ A lookup table has one key an entry, no learned similarity and no composition. I
 value written at one context is read by every context that shares its units, in proportion to
 the overlap; W_e learns which inputs share units; the slow compartment is the feed-forward's role
 (keys and values, Geva 2021) on a sparse key; depth composes, since a value in layer l is a cue
-in layer l+1; rings count by rule. `learn2fly/lobe/structure.py` tests whether the trained model
+in layer l+1; rings count by rule. `lobe/structure.py` tests whether the trained model
 uses it: exact answers on what training never showed, d 64 and 2 layers, against a
 nearest-neighbour memory and an associative memory (a fixed random sparse code, read by least
 squares or written by the delta rule) given the same examples. One seed; ranges are 3.
