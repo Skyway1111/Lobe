@@ -1,8 +1,11 @@
 # Lobe
+One learning unit from raw bits: a transformer replacement built from the fly's mushroom body and central complex
+that is generic (can serve a text generator, an image classifier and a game agent, etc) measured against a transformer
+at matched size and training time.
 
-Goal and runs: [README.md](README.md). The bar, the layer, its measurements and build order:
-[design.md](design.md). Where code lives: [architecture.md](architecture.md). Speed:
-[benchmarks.md](benchmarks.md).
+The bar, where the layer stands and the build order: [design.md](design.md). 
+Code:[architecture.md](architecture.md). 
+Speed: [benchmarks.md](benchmarks.md).
 
 ## Working rules
 
@@ -13,6 +16,26 @@ Goal and runs: [README.md](README.md). The bar, the layer, its measurements and 
   fused) and run the cheapest test that answers. A choice not yet tried stays listed as untried
   in design.md's trials.
 - Ad hoc scripts go outside the repository.
+- All runs should have a timeout and have an estimated time of 10 minutes or less (unless otherwise specified why it should be longer)
+
+## Run
+
+```
+python -m lobe.tasks text --data enwik8 lobe-predict+carry transformer
+python -m lobe.tasks persist --data enwik8 lobe-predict+carry
+python -m lobe.tasks mnist lobe transformer
+python -m lobe.tasks maze lobe lstm transformer
+python -m lobe.structure [test ...] [--learners ...] [--seeds 3]
+```
+
+Run from the repository root. Text and agent runs print their projected minutes after a few steps.
+
+## Data
+
+`data/` is untracked. Text: `enwik8` (Hutter Prize, unzipped) and `shakespeare.txt`. Images:
+MNIST's four `*-idx*-ubyte.gz` files. Text runs save `<data>-<learner>.pt` checkpoints there,
+which `persist` loads; `data/research-nov7/` holds design.md's raw runs.
+
 
 ## Environment
 
