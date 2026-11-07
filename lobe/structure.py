@@ -54,14 +54,14 @@ LEARNERS = {
     "lobe-quat-nofast": {"rings": 8, "quats": 8, "modes": ()},
     "lobe-text": {"modes": ("predict",), "fast_N": 256, "fast_k": 8, "rings": 0},
     "lobe-text-f1024": {"modes": ("predict",), "fast_N": 1024, "fast_k": 8, "rings": 0},
-    "lobe2": {"N": 192, "fast_N": 128, "fast_k": 8, "raw": True, "usage": False, "latch": True},
+    "lobe2": {"N": 192, "fast_N": 128, "fast_k": 8, "raw": True, "latch": True, "forget": 0.99},
     "lobe2-icos": {
         "N": 192,
         "fast_N": 128,
         "fast_k": 8,
         "raw": True,
-        "usage": False,
         "latch": True,
+        "forget": 0.99,
         "rings": 0,
         "quats": 16,
         "exact": True,
@@ -72,8 +72,8 @@ LEARNERS = {
         "fast_k": 8,
         "rings": 0,
         "raw": True,
-        "usage": False,
         "latch": True,
+        "forget": 0.99,
         "bits": 16,
     },
     "lobe2-text-f1024": {
@@ -82,8 +82,8 @@ LEARNERS = {
         "fast_k": 8,
         "rings": 0,
         "raw": True,
-        "usage": False,
         "latch": True,
+        "forget": 0.99,
         "bits": 16,
     },
     "transformer": None,
@@ -102,7 +102,12 @@ def pm(b):
 
 
 def make(learner, inp, out, tokens):
-    kw, d = LEARNERS[learner], 80 if learner.endswith("d80") else D
+    """A learner by name; a Lobe's name may add `tasks.FLAGS` after +, as in lobe2+fgate."""
+    from learn2fly.lobe.tasks import FLAGS  # noqa: PLC0415 - tasks imports this module's peers
+
+    base, *flags = learner.split("+")
+    kw, d = LEARNERS[base], 80 if base.endswith("d80") else D
+    kw = None if kw is None else kw | {k: v for f in flags for k, v in FLAGS[f].items()}
     return Net("transformer" if kw is None else "lobe", inp, out, d=d, layers=LAYERS, tokens=tokens,
                **(kw or {})).to(DEV)  # fmt: skip
 
@@ -396,7 +401,7 @@ class Increment:
 
             return pred
 
-        def search(raw):  # every behaviour consistent with both demonstrations, by majority
+        def search(raw):  # the commonest whole output of the behaviours both demonstrations allow
             xd, yd, xq, _ = raw
             E, R = xd.shape[0], len(self.reps)
             r = self.reps[:, None].expand(R, E)
@@ -405,8 +410,11 @@ class Increment:
                 .all(-1)
                 .all(-1)
             )
-            outs = self.run(r, xq[None].expand(R, *xq.shape)).float()
-            return (ok[..., None] * outs).sum(0) / ok.sum(0)[:, None].clamp_min(1) > 0.5
+            outs = self.run(r, xq[None].expand(R, *xq.shape))
+            seq = (outs << torch.arange(outs.shape[-1], device=DEV)).sum(-1)  # (R, E) as integers
+            best = torch.stack([v[c.argmax()] for v, c in
+                                (seq[ok[:, e], e].unique(return_counts=True) for e in range(E))])  # fmt: skip
+            return bits(best, outs.shape[-1]).bool()
 
         return {"nearest": self.score(pred=lookup(nearest)),
                 "associative": self.score(pred=lookup(lambda k, v, q: delta_store(code(k), v, code(q)))),

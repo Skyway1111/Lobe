@@ -56,6 +56,8 @@ FLAGS = {
     "h3": {"hash_from": 3},
     "h1": {"hash_from": 1},
     "mean": {"mean": True},
+    "forget": {"usage": True, "forget": 0.99},
+    "breg16": {"bregs": 16},
 }
 FLAGS |= {
     f"n{n}": {"N": n} for n in (128, 160, 192, 224, 320, 384, 448, 512, 576, 1024, 2048, 4096)
@@ -156,7 +158,7 @@ def text(
                 net.train()
         wall = time.time() - t0
         line = (
-            f"{data} {name:20s} lr {lr:g} seed {seed} {params(net):8d} params: "
+            f"{data} {name:20s} lr {lr:g} seed {seed} d {d} batch {batch} {params(net):8d} params: "
             f"reset {validate(net, va, T):.3f}"
         )
         if carry or kind == "lobe":
@@ -164,7 +166,8 @@ def text(
         print(f"{line} bits a byte, {wall / 60:.1f} min; at steps "
               + ", ".join(f"{a} {b:.3f}" for a, b in curve), flush=True)  # fmt: skip
         tag = (("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if seed == 0 else f"-seed{seed}")
-               + ("" if chunks == 8 else f"-ch{chunks}") + ("" if not jump else f"-jump{jump:g}"))  # fmt: skip
+               + ("" if chunks == 8 else f"-ch{chunks}") + ("" if not jump else f"-jump{jump:g}")
+               + ("" if d == 128 else f"-d{d}") + ("" if batch == 64 else f"-b{batch}"))  # fmt: skip
         torch.save(net.state_dict(), DATA / f"{data}-{name}{tag}.pt")
 
 
@@ -234,8 +237,8 @@ def persist(
 
 # ------------------------------------------------------------------ images
 def mnist(names, epochs=3, d=64, layers=4, seed=0):
-    """MNIST as 49 4x4 patches in raster order; the Lobe reads the last step, the transformer
-    (bidirectional) the mean of steps."""
+    """MNIST as 49 4x4 patches in raster order; the Lobe reads the last step (the mean of steps with
+    `mean`), the transformer (bidirectional) the mean of steps."""
 
     def load(f, off):
         return np.frombuffer(gzip.open(DATA / f).read(), np.uint8, offset=off)
@@ -396,6 +399,7 @@ if __name__ == "__main__":
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--chunks", type=int, default=8, help="consecutive chunks a carried stream")
     p.add_argument("--jump", type=float, default=0.0, help="chance a stream jumps at a chunk")
+    p.add_argument("--d", type=int, default=128, help="width")
     a = p.parse_args()
     AMP = a.amp
     if a.task == "text":
@@ -408,6 +412,7 @@ if __name__ == "__main__":
             seed=a.seed,
             chunks=a.chunks,
             jump=a.jump,
+            d=a.d,
         )
     elif a.task == "persist":
         persist(a.names, a.data, lr=a.lr, jump=a.jump)

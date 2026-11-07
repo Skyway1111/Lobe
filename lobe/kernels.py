@@ -309,10 +309,11 @@ def lscan(a, b, x0=None):
 
 
 @triton.jit
-def _delta_fwd(KI, KV, RI, RV, U, BETA, FM, R, E, T, N, K, D,
+def _delta_fwd(KI, KV, KH, RI, RV, U, BETA, FM, R, E, T, N, K, D,
                BK: tl.constexpr, BD: tl.constexpr, ND):  # fmt: skip
     """The delta rule with sparse keys, one sequence a program, step by step: F (N, D) in global
-    memory; a step gathers and scatters only the K columns its key and read select."""
+    memory; a step gathers and scatters only the K columns its key and read select. The
+    prediction reads the key KV, the write adds along KH."""
     b, pd = tl.program_id(0).to(tl.int64), tl.program_id(1)
     j = tl.arange(0, BK)
     e = pd * BD + tl.arange(0, BD)
@@ -323,6 +324,7 @@ def _delta_fwd(KI, KV, RI, RV, U, BETA, FM, R, E, T, N, K, D,
         row = (b * T + t) * K
         ki = tl.load(KI + row + j, mask=mj, other=0).to(tl.int64)
         kv = tl.load(KV + row + j, mask=mj, other=0.0)
+        kh = tl.load(KH + row + j, mask=mj, other=0.0)
         ri = tl.load(RI + row + j, mask=mj, other=0).to(tl.int64)
         rv = tl.load(RV + row + j, mask=mj, other=0.0)
         u = tl.load(U + (b * T + t) * D + e, mask=me, other=0.0)
@@ -330,7 +332,7 @@ def _delta_fwd(KI, KV, RI, RV, U, BETA, FM, R, E, T, N, K, D,
         fk = tl.load(Fb + ki[:, None] * D + e[None, :], mask=m2, other=0.0)
         err = u - tl.sum(kv[:, None] * fk, 0)
         tl.store(
-            Fb + ki[:, None] * D + e[None, :], fk + kv[:, None] * (beta * err)[None, :], mask=m2
+            Fb + ki[:, None] * D + e[None, :], fk + kh[:, None] * (beta * err)[None, :], mask=m2
         )
         tl.debug_barrier()
         fr = tl.load(Fb + ri[:, None] * D + e[None, :], mask=m2, other=0.0)
@@ -340,9 +342,25 @@ def _delta_fwd(KI, KV, RI, RV, U, BETA, FM, R, E, T, N, K, D,
 
 
 @triton.jit
-def _delta_bwd(KI, KV, RI, RV, BETA, E, DR, FM, G, DKV, DRV, DU, DBETA, T, N, K, D,
+def _delta_read(RI, RV, DR, FM, G, DRV, b, t, pd, T, N, K, D, B_T_K, j, e, mj, me, m2):
+    """The read's share of the reverse step: dL/dq from F as it was read, and G += q dR^T."""
+    row = (b * T + t) * K
+    ri = tl.load(RI + row + j, mask=mj, other=0).to(tl.int64)
+    rv = tl.load(RV + row + j, mask=mj, other=0.0)
+    dr = tl.load(DR + (b * T + t) * D + e, mask=me, other=0.0)
+    Fb, Gb = FM + b * N * D, G + b * N * D
+    fr = tl.load(Fb + ri[:, None] * D + e[None, :], mask=m2, other=0.0)
+    tl.store(DRV + pd * B_T_K + row + j, tl.sum(fr * dr[None, :], 1), mask=mj)
+    gr = tl.load(Gb + ri[:, None] * D + e[None, :], mask=m2, other=0.0)
+    tl.store(Gb + ri[:, None] * D + e[None, :], gr + rv[:, None] * dr[None, :], mask=m2)
+    tl.debug_barrier()
+
+
+@triton.jit
+def _delta_bwd(KI, KV, KH, RI, RV, BETA, E, DR, FM, G, DKV, DKH, DRV, DU, DBETA, T, N, K, D,
                BK: tl.constexpr, BD: tl.constexpr, ND):  # fmt: skip
-    """Reverse of _delta_fwd: FM holds F_T and is walked back by undoing each write; G is dL/dF."""
+    """Reverse of _delta_fwd: FM holds F_T and is walked back by undoing each write; G is dL/dF.
+    A step's read of F_t is taken back before its write is undone."""
     b, pd = tl.program_id(0).to(tl.int64), tl.program_id(1)
     j = tl.arange(0, BK)
     e = pd * BD + tl.arange(0, BD)
@@ -354,26 +372,20 @@ def _delta_bwd(KI, KV, RI, RV, BETA, E, DR, FM, G, DKV, DRV, DU, DBETA, T, N, K,
     for s in range(T):
         t = T - 1 - s
         row = (b * T + t) * K
+        _delta_read(RI, RV, DR, FM, G, DRV, b, t, pd, T, N, K, D, B_T_K, j, e, mj, me, m2)
         ki = tl.load(KI + row + j, mask=mj, other=0).to(tl.int64)
         kv = tl.load(KV + row + j, mask=mj, other=0.0)
-        ri = tl.load(RI + row + j, mask=mj, other=0).to(tl.int64)
-        rv = tl.load(RV + row + j, mask=mj, other=0.0)
-        dr = tl.load(DR + (b * T + t) * D + e, mask=me, other=0.0)
+        kh = tl.load(KH + row + j, mask=mj, other=0.0)
         err = tl.load(E + (b * T + t) * D + e, mask=me, other=0.0)
         beta = tl.load(BETA + b * T + t)
-        fr = tl.load(Fb + ri[:, None] * D + e[None, :], mask=m2, other=0.0)
-        tl.store(DRV + pd * B_T_K + row + j, tl.sum(fr * dr[None, :], 1), mask=mj)
-        gr = tl.load(Gb + ri[:, None] * D + e[None, :], mask=m2, other=0.0)
-        tl.store(Gb + ri[:, None] * D + e[None, :], gr + rv[:, None] * dr[None, :], mask=m2)
-        tl.debug_barrier()
         gk = tl.load(Gb + ki[:, None] * D + e[None, :], mask=m2, other=0.0)
         fk = tl.load(Fb + ki[:, None] * D + e[None, :], mask=m2, other=0.0)
         delta = beta * err
-        dd = tl.sum(kv[:, None] * gk, 0)
+        dd = tl.sum(kh[:, None] * gk, 0)
         dpred = -beta * dd
-        fk = fk - kv[:, None] * delta[None, :]
-        dkv = tl.sum(gk * delta[None, :], 1) + tl.sum(fk * dpred[None, :], 1)
-        tl.store(DKV + pd * B_T_K + row + j, dkv, mask=mj)
+        fk = fk - kh[:, None] * delta[None, :]
+        tl.store(DKH + pd * B_T_K + row + j, tl.sum(gk * delta[None, :], 1), mask=mj)
+        tl.store(DKV + pd * B_T_K + row + j, tl.sum(fk * dpred[None, :], 1), mask=mj)
         tl.store(DU + (b * T + t) * D + e, beta * dd, mask=me)
         tl.store(DBETA + pd * B_T + b * T + t, tl.sum(dd * err, 0))
         tl.store(Gb + ki[:, None] * D + e[None, :], gk + kv[:, None] * dpred[None, :], mask=m2)
@@ -478,76 +490,62 @@ WARPS, DBLOCK = 1, 32
 
 
 class SparseDelta(torch.autograd.Function):
-    """F_t = F_{t-1} + beta_t (u_t - F_{t-1} k_t) k_t^T, r_t = F_t q_t, with k_t and q_t given as
-    K indices and values a step; F is (B, N, D). Gradients reach the key and read values, u, beta
-    and F0 (the adjoint left when the reverse walk reaches t = 0); the indices are constants."""
+    """F_t = F_{t-1} + beta_t (u_t - F_{t-1} k_t) h_t^T, r_t = F_t q_t,
+    with the key k_t, write vector h_t (k_t when None) and read q_t given as K indices and values
+    a step; F is (B, N, D). Gradients reach the key, write and read values, u, beta and F0 (the
+    adjoint left when the reverse walk reaches t = 0); the indices are constants."""
 
     @staticmethod
-    def forward(ctx, ki, kv, ri, rv, u, beta, F0, shift):
+    def forward(ctx, ki, kv, ri, rv, u, beta, F0, shift, kh):
         B, T, K = ki.shape
-        ctx.shift = shift
+        ctx.shift = shift = shift and kh is None
+        ctx.same = kh is None
         N, D = F0.shape[1], u.shape[-1]
         Fm = F0.clone()
         R, E = torch.empty_like(u), torch.empty_like(u)
-        args = [t.contiguous() for t in (ki, kv, ri, rv, u, beta)]
+        ki, kv, ri, rv, u, beta = (t.contiguous() for t in (ki, kv, ri, rv, u, beta))
+        kh = kv if kh is None else kh.contiguous()
         BD = min(DBLOCK, triton.next_power_of_2(D))
-        (_shift_fwd if shift else _delta_fwd)[(B, triton.cdiv(D, BD))](
-            *args,
-            Fm,
-            R,
-            E,
-            T,
-            N,
-            K,
-            D,
-            BK=triton.next_power_of_2(K),
-            BD=BD,
-            ND=B,
-            num_warps=WARPS,
-        )
-        ctx.save_for_backward(*args[:4], args[5], E, Fm)
+        grid, kw = (B, triton.cdiv(D, BD)), dict(BK=triton.next_power_of_2(K), BD=BD, ND=B)
+        if shift:
+            _shift_fwd[grid](ki, kv, ri, rv, u, beta, Fm, R, E, T, N, K, D, **kw, num_warps=WARPS)
+        else:
+            _delta_fwd[grid](ki, kv, kh, ri, rv, u, beta, Fm, R, E, T, N, K, D, **kw,
+                             num_warps=WARPS)  # fmt: skip
+        ctx.save_for_backward(ki, kv, kh, ri, rv, beta, E, Fm)
         return R, Fm
 
     @staticmethod
     def backward(ctx, dR, dF):
-        ki, kv, ri, rv, beta, E, Fm = ctx.saved_tensors
+        ki, kv, kh, ri, rv, beta, E, Fm = ctx.saved_tensors
         B, T, K = ki.shape
         N, D = Fm.shape[1], E.shape[-1]
         G = torch.zeros_like(Fm) if dF is None else dF.contiguous().clone()
         Fw = Fm.clone()
         BD = min(DBLOCK, triton.next_power_of_2(D))
         nb = triton.cdiv(D, BD)
+        grid, kw = (B, nb), dict(BK=triton.next_power_of_2(K), BD=BD, ND=B, num_warps=WARPS)
         dkv, drv = kv.new_empty(nb, *kv.shape), rv.new_empty(nb, *rv.shape)
         du, dbeta = torch.empty_like(E), beta.new_empty(nb, *beta.shape)
-        (_shift_bwd if ctx.shift else _delta_bwd)[(B, nb)](
-            ki,
-            kv,
-            ri,
-            rv,
-            beta,
-            E,
-            dR.contiguous(),
-            Fw,
-            G,
-            dkv,
-            drv,
-            du,
-            dbeta,
-            T,
-            N,
-            K,
-            D,
-            BK=triton.next_power_of_2(K),
-            BD=BD,
-            ND=B,
-            num_warps=WARPS,
-        )
+        dR = dR.contiguous()
+        if ctx.shift:
+            _shift_bwd[grid](ki, kv, ri, rv, beta, E, dR, Fw, G, dkv, drv, du, dbeta, T, N, K, D,
+                             **kw)  # fmt: skip
+            dkh = None
+        else:
+            dkh = kv.new_empty(nb, *kv.shape)
+            _delta_bwd[grid](ki, kv, kh, ri, rv, beta, E, dR, Fw, G, dkv, dkh, drv, du, dbeta, T,
+                             N, K, D, **kw)  # fmt: skip
+            dkh = dkh.sum(0)
         dkv, drv, dbeta = dkv.sum(0), drv.sum(0), dbeta.sum(0)
-        return None, dkv, None, drv, du, dbeta, G, None
+        if ctx.same and dkh is not None:
+            dkv, dkh = dkv + dkh, None
+        return None, dkv, None, drv, du, dbeta, G, None, dkh
 
 
-def sparse_delta(ki, kv, ri, rv, u, beta, F0, shift=False):
+def sparse_delta(ki, kv, ri, rv, u, beta, F0, shift=False, kh=None):
     """The delta rule over (B, T) with K-sparse keys (ki, kv) and reads (ri, rv); F0 (B, N, D).
     shift: each key is the last read, (ki, kv)[:, t] = (ri, rv)[:, t - 1], in the same order.
-    Returns each step's read (B, T, D) and the last F."""
-    return SparseDelta.apply(ki, kv, ri, rv, u, beta.reshape(u.shape[:2]), F0, shift)
+    kh: the write vector's values at ki (the key's when None). Returns each step's read (B, T, D)
+    and the last F."""
+    return SparseDelta.apply(ki, kv, ri, rv, u, beta.reshape(u.shape[:2]), F0, shift, kh)

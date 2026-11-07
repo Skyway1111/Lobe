@@ -39,12 +39,15 @@ class Lobe(nn.Module):
     2); without them the compartments share the slow code. dv: the width of the values the
     compartments store (F is dv x N). conv: the causal convolution's width, 0 for none. beta_max 2
     gives the compartments' transitions negative eigenvalues. raw: the slow code unnormalized (two
-    codes). latch: a gated integrator beside the compartments. hash False: no fast compartment
-    (the latch alone). exact: quaternion rings snap to 2I. bits: the codes' selection resolution."""
+    codes). latch: a gated integrator beside the compartments, with read gates on it and on the
+    fast read. hash False: no fast compartment (the latch alone). exact: quaternion rings snap to
+    2I. bits: the codes' selection resolution. forget: use counts, forgotten at that rate, divide
+    the write vector. bregs: Boolean registers."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
-                 conv=4, raw=False, latch=False, hash=True, exact=False, bits=32):  # fmt: skip
+                 conv=4, raw=False, latch=False, hash=True, exact=False, bits=32, forget=None,
+                 bregs=0):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
@@ -52,6 +55,10 @@ class Lobe(nn.Module):
         self.fast_k = fast_k or (max(1, fast_N // 16) if fast_N else self.k)
         self.modes, self.usage, self.rings, self.beta_max = tuple(modes), usage, rings, beta_max
         self.quats, self.raw, self.latch, self.hash, self.bits = quats, raw, latch, hash, bits
+        self.forget, self.bregs = forget, bregs
+        if bregs:  # Boolean registers: each step one of s, 1 - s, 0, 1 (straight-through)
+            self.W_bs = nn.Linear(d, 4 * bregs)
+            self.W_br = nn.Linear(bregs, d, bias=False)
         self.ln = nn.LayerNorm(d)
         self.cw, dv = conv, dv or d
         self.conv = nn.Conv1d(d, d, conv, groups=d) if conv > 1 else None  # fed the last cw-1 first
@@ -59,8 +66,9 @@ class Lobe(nn.Module):
         self.slow = nn.Linear(self.N, d, bias=False)
         self.W_f = nn.Linear(d, fast_N) if fast_N and hash else None
         if latch:  # s_t = (1 - g_t) s_{t-1} + g_t u_t of the first compartment's values, a gate
-            # per value; read through a scalar gate, so it can be left unread
-            self.W_g, self.W_o = nn.Linear(d, dv), nn.Linear(d, 1)
+            # per value, read through its own map; a scalar read gate on it and on the fast read
+            self.W_g, self.W_o = nn.Linear(d, dv), nn.Linear(d, 2 if hash else 1)
+            self.W_l = nn.Linear(dv, d, bias=False)
             with torch.no_grad():  # time constants log-uniform over 1 to 256 steps at the start
                 gate = torch.logspace(0, -math.log10(256), dv)
                 self.W_g.bias.copy_(torch.logit(gate.clamp(1e-4, 1 - 1e-4)))
@@ -110,10 +118,19 @@ class Lobe(nn.Module):
         beta = full(self.beta_max * torch.sigmoid(self.W_b[mode](x)))
         F0 = st[0] if st else None
         n0 = st[1] if st else None
-        if not self.usage and fv.is_cuda and fv.dtype == torch.float32:
+        if (not self.usage or self.forget) and fv.is_cuda and fv.dtype == torch.float32:
             if F0 is None:
                 F0 = fv.new_zeros(B, N, u.shape[-1])
-            R, Fm = sparse_delta(ki, kv, ri, rv, full(u), beta, F0, shift=mode == "predict")
+            kh = None
+            if self.forget:  # use counts forgotten at rate 1 - forget, this step's use included:
+                # the write vector leans on the less-used units and still meets the key at 1
+                with torch.no_grad():
+                    lam = torch.full((B, T, N), self.forget, device=kv.device)
+                    n = lscan(lam, dense(ki, (kv != 0).to(kv.dtype), N), n0)
+                    n0, n = n[:, -1], n.gather(-1, ki).clamp_min(1.0)
+                kw = kv / n
+                kh = kw / (kv * kw).sum(-1, keepdim=True).clamp_min(1e-12)
+            R, Fm = sparse_delta(ki, kv, ri, rv, full(u), beta, F0, shift=mode == "predict", kh=kh)
         else:
             key, read = dense(ki, kv, N), dense(ri, rv, N)
             if self.usage:  # use counts so far, this step's included, at each active unit
@@ -140,7 +157,7 @@ class Lobe(nn.Module):
         """state: one entry a compartment, then (the convolution's last inputs, ring phases,
         quaternions)."""
         nm = len(self.modes)
-        tail, phi0, q0 = state[nm] if state else (None, 0.0, None)
+        tail, phi0, q0 = state[nm][:3] if state else (None, 0.0, None)
         x0 = self.ln(h)
         B, T, d = h.shape
         lag = max(self.cw - 1, 0)
@@ -149,11 +166,8 @@ class Lobe(nn.Module):
         fast_raw = self.W_f is not None or not self.hash  # the slow code stands alone
         if self.raw and fast_raw:  # rectified, its k largest kept in place: no indices needed
             a = full(self.W_e(x))
-            c = (
-                F.relu(a)
-                if self.k >= self.N
-                else torch.where(a >= kth(a, self.k, self.bits), F.relu(a), 0.0)
-            )
+            c = (F.relu(a) if self.k >= self.N
+                 else torch.where(a >= kth(a, self.k, self.bits), F.relu(a), 0.0))  # fmt: skip
             ci = None
         else:
             ci = code(self.W_e(x), self.k, not (self.raw and fast_raw), bits=self.bits)
@@ -172,8 +186,13 @@ class Lobe(nn.Module):
             if self.latch and i == 0:
                 g, u = torch.sigmoid(full(self.W_g(x))), full(u)
                 sl = lscan(1 - g, g * u, state[nm + 1] if state else None)
-                R, latch = R + torch.sigmoid(full(self.W_o(x))) * sl, sl[:, -1]
-            out = out + self.W_m[mode](R)
+                latch = sl[:, -1]
+                o = torch.sigmoid(full(self.W_o(x)))
+                if self.hash:
+                    R = o[..., :1] * R
+                out = out + self.W_l(o[..., -1:] * sl)
+            if R.dim():  # a latch-only layer has no fast read
+                out = out + self.W_m[mode](R)
             news.append(nw)
         if latch is not None:
             news.append(latch)
@@ -197,8 +216,22 @@ class Lobe(nn.Module):
             if q0 is not None:
                 q = qmul(q0, q)
             q_last = q[:, -1:]
+            if self.exact:  # the carried state back on its group element: exact at any length
+                g = _2I.to(q_last)
+                q_last = g[(q_last @ g.T).argmax(-1)]
             out = out + self.W_r(rotation(q).flatten(2))
-        tail_state = (xin[:, xin.shape[1] - lag :], phi_last, q_last)
+        b_last = None
+        if self.bregs:  # s_t = a_t s_{t-1} + b_t, (a, b) one of (1, 0), (-1, 1), (0, 0), (0, 1)
+            p = torch.softmax(full(self.W_bs(x)).view(B, T, self.bregs, 4), -1)
+            hard = F.one_hot(p.argmax(-1), 4).to(p.dtype)
+            p = p + (hard - p).detach()
+            ab = _BOOL.to(p)
+            a, b = p @ ab[:, 0], p @ ab[:, 1]
+            b0 = state[nm][3] if state and len(state[nm]) > 3 else None
+            sreg = lscan(a, b, b0)
+            b_last = sreg[:, -1]
+            out = out + self.W_br(2 * sreg - 1)
+        tail_state = (xin[:, xin.shape[1] - lag :], phi_last, q_last, b_last)
         if state is None:
             return h + out, None
         return h + out, (*news[:nm], tail_state, *news[nm:])
@@ -255,6 +288,9 @@ for _e, _terms in enumerate(_TERMS):
     for _i, _j, _c in _terms:
         _ROT[_i, _j, _e] = _c
 _ROT = _ROT.view(16, 9)
+
+
+_BOOL = torch.tensor([[1.0, 0.0], [-1.0, 1.0], [0.0, 0.0], [0.0, 1.0]])  # keep, flip, clear, set
 
 
 def _icosians():
