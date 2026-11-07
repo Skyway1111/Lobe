@@ -68,7 +68,8 @@ FLAGS |= {
 }  # the compartments' own code (two codes)
 FLAGS |= {f"dv{n}": {"dv": n} for n in (16, 32, 64)}  # the width of the stored values
 FLAGS |= {f"k{n}": {"k": n} for n in (8, 16)} | {f"fk{n}": {"fast_k": n} for n in (2, 4, 8)}
-FLAGS |= {f"r{n}": {"rings": n} for n in (0, 4)} | {f"c{n}": {"conv": n} for n in (0, 2, 8)}
+FLAGS |= {f"heads{n}": {"heads": n} for n in (1, 2)}  # gdn and transformer heads
+FLAGS |= {f"r{n}": {"rings": n} for n in (0, 4)} | {f"c{n}": {"conv": n} for n in (0, 2, 4, 8)}
 EVAL = (100, 250, 500, 1000, 1500, 2000)
 
 

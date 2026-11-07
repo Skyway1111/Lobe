@@ -339,20 +339,31 @@ def rope(x, start=0):
     return torch.cat([a * c - b * s, a * s + b * c], -1)
 
 
+class Square(nn.Module):
+    def forward(self, x):
+        return F.relu(x).square()
+
+
 class Block(nn.Module):
     """Pre-norm transformer block, rotary positions, MLP 4d. mem > 0 makes it Transformer-XL: a
-    carried state is the last mem keys and values, attended to without gradient."""
+    carried state is the last mem keys and values, attended to without gradient. conv, square: the
+    Lobe's causal depthwise convolution on the attention's input and squared-rectifier MLP."""
 
-    def __init__(self, d, heads=4, causal=True, mem=0):
+    def __init__(self, d, heads=4, causal=True, mem=0, conv=0, square=False):
         super().__init__()
         self.h, self.causal, self.mem = heads, causal, mem
         self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.conv = nn.Conv1d(d, d, conv, groups=d, padding=conv - 1) if conv > 1 else None
         self.qkv, self.o = nn.Linear(d, 3 * d), nn.Linear(d, d)
-        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), Square() if square else nn.GELU(),
+                                 nn.Linear(4 * d, d))  # fmt: skip
 
     def forward(self, h, state=None):
         B, T, d = h.shape
-        q, k, v = self.qkv(self.ln1(h)).view(B, T, 3, self.h, d // self.h).permute(2, 0, 3, 1, 4)
+        a = self.ln1(h)
+        if self.conv is not None:  # causal: the right padding's outputs dropped
+            a = a + self.conv(a.transpose(1, 2))[..., :T].transpose(1, 2)
+        q, k, v = self.qkv(a).view(B, T, 3, self.h, d // self.h).permute(2, 0, 3, 1, 4)
         new = None
         if self.mem and state:
             kp, vp = state
@@ -369,6 +380,76 @@ class Block(nn.Module):
         return h + self.mlp(self.ln2(h)), new
 
 
+@torch.autocast("cuda", enabled=False)
+def gated_delta(q, k, v, g, beta, S0, C):
+    """S_t = a_t S_{t-1} (I - beta_t k_t k_t^T) + beta_t v_t k_t^T, read S_t q_t; q, k, v (B, H, T,
+    D), g = log a_t and beta (B, H, T). In chunks of C with G the decay's cumulative log:
+    (I + diag(beta) A) delta = diag(beta) (v - e^G k S0), A_tj = e^(G_t - G_j) k_t . k_j for j < t.
+    S is (D_k, D_v). Returns the reads and the last S."""
+    B, H, T, D = k.shape
+    n = -(-T // C)
+    if n * C != T:  # zero keys and rates write nothing; zero log decay keeps S
+        q, k, v = (F.pad(t, (0, 0, 0, n * C - T)) for t in (q, k, v))
+        g, beta = (F.pad(t, (0, n * C - T)) for t in (g, beta))
+    q, k, v = (full(t).view(B, H, n, C, -1) for t in (q, k, v))
+    G, beta = full(g).view(B, H, n, C).cumsum(-1), full(beta).view(B, H, n, C, 1)
+    low = torch.ones(C, C, dtype=torch.bool, device=k.device).tril()
+    W = (G[..., :, None] - G[..., None, :]).masked_fill(~low, -math.inf).exp()  # e^(G_t - G_j)
+    A = (k @ k.transpose(-1, -2) * W).tril(-1)
+    QK = q @ k.transpose(-1, -2) * W
+    M = torch.eye(C, device=k.device) + beta * A
+    S, out = (k.new_zeros(B, H, D, v.shape[-1]) if S0 is None else S0), []
+    for c in range(n):
+        e = G[:, :, c, :, None].exp()
+        delta = torch.linalg.solve_triangular(
+            M[:, :, c], beta[:, :, c] * (v[:, :, c] - e * (k[:, :, c] @ S)), upper=False,
+            unitriangular=True)  # fmt: skip
+        out.append(e * (q[:, :, c] @ S) + QK[:, :, c] @ delta)
+        last = G[:, :, c, -1:]
+        S = last[..., None].exp() * S + ((last - G[:, :, c]).exp()[..., None] * k[:, :, c]).transpose(
+            -1, -2) @ delta  # fmt: skip
+    return torch.cat(out, 2)[:, :, :T], S
+
+
+class GatedDeltaNet(nn.Module):
+    """Gated DeltaNet (Yang, Kautz and Hatamizadeh 2025) as fla-org builds it: q, k, v through a
+    causal convolution and SiLU, q and k unit length, Mamba-2's decay, the read RMS-normed and
+    gated, then an MLP 3.5d wide (equal parameters to the transformer block). state: (S, the
+    convolution's last inputs)."""
+
+    def __init__(self, d, heads=4, conv=4, square=False, chunk=64):
+        super().__init__()
+        self.h, self.cw, self.C = heads, conv, chunk
+        self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.qkv = nn.Linear(d, 3 * d, bias=False)
+        self.conv = nn.Conv1d(3 * d, 3 * d, conv, groups=3 * d, bias=False)
+        self.ab = nn.Linear(d, 2 * heads)  # the decay's step and the write rate, a head each
+        self.A_log = nn.Parameter(torch.empty(heads).uniform_(1, 16).log())
+        dt = torch.empty(heads).uniform_(math.log(1e-3), math.log(0.1)).exp()
+        self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))  # softplus^-1(dt)
+        self.norm = nn.RMSNorm(d // heads)
+        self.gate, self.o = nn.Linear(d, d, bias=False), nn.Linear(d, d, bias=False)
+        self.mlp = nn.Sequential(nn.Linear(d, 7 * d // 2), Square() if square else nn.GELU(),
+                                 nn.Linear(7 * d // 2, d))  # fmt: skip
+
+    def forward(self, h, state=None):
+        B, T, d = h.shape
+        H, lag = self.h, self.cw - 1
+        x = self.ln1(h)
+        z = self.qkv(x)
+        zin = torch.cat([state[1] if state else z.new_zeros(B, lag, 3 * d), z], 1)
+        z = F.silu(self.conv(zin.transpose(1, 2)).transpose(1, 2))
+        q, k, v = z.view(B, T, 3, H, d // H).permute(2, 0, 3, 1, 4)
+        a, b = full(self.ab(x)).view(B, T, 2, H).permute(2, 0, 3, 1)
+        g = -self.A_log.exp()[:, None] * F.softplus(a + self.dt_bias[:, None])
+        o, S = gated_delta(F.normalize(q, dim=-1), F.normalize(k, dim=-1), v, g, torch.sigmoid(b),
+                           state[0] if state else None, self.C)  # fmt: skip
+        o = self.norm(o.to(x.dtype)).transpose(1, 2).reshape(B, T, d) * F.silu(self.gate(x))
+        h = h + self.o(o)
+        h = h + self.mlp(self.ln2(h))
+        return h, (None if state is None else (S, zin[:, zin.shape[1] - lag :]))
+
+
 class Recurrent(nn.Module):
     """An LSTM layer on the residual stream, the usual recurrent agent's core."""
 
@@ -380,7 +461,7 @@ class Recurrent(nn.Module):
         return h + self.rnn(self.ln(h))[0], None
 
 
-KINDS = {"lobe": Lobe, "transformer": Block, "lstm": Recurrent}
+KINDS = {"lobe": Lobe, "transformer": Block, "lstm": Recurrent, "gdn": GatedDeltaNet}
 
 
 class Net(nn.Module):

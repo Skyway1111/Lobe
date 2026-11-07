@@ -7,9 +7,11 @@ by lookup; keeps learning after training; and reaches a given quality in less tr
 typical transformer at every size of a declared range (section 7). At 827k parameters on bytes, a
 dense squared slow code learns enwik8 to 1.620 bits a byte with memory carried and 1.779 in
 independent 256-byte windows, averaged over five seeds. The sparse rectified slow code at the same
-size reads 1.633 and 1.795. The tuned 859k transformer reads 1.895 in those windows. At 12.6M
-parameters, d 512, the dense squared layer reads 1.605 reset and 1.445 carried against the tuned
-transformer's 1.698, on one seed. Bits are untested. This document holds the measured layer and what
+size reads 1.633 and 1.795. The tuned 859k transformer reads 1.895 in those windows and 1.802-1.809
+given the Lobe's width-4 causal convolution, which is most of the windowed lead. Tuned Gated
+DeltaNet reads 1.928 and 1.865 carried: the carried lead is the Lobe's sparse-keyed fast memory.
+At 12.6M parameters, d 512, one seed, the dense squared layer reads 1.605 reset and 1.445 carried
+against the conv transformer's 1.642 and Gated DeltaNet's 1.728 and 1.605. Bits are untested. This document holds the measured layer and what
 training builds in it (section 1), the two codes (section 2), the measurements, and the build order.
 The code: [architecture.md](architecture.md).
 
@@ -253,9 +255,21 @@ layer, the slow code 448 wide, no rings.
 |---|---|---|---|---|---|
 | transformer | 1.2e-2 to 2.4e-2 | 859k | | 1.894-1.895 | |
 | Transformer-XL, cache 256 | 1.2e-2 | 859k | 262,144 | 1.981 | 1.929 |
+| transformer, the Lobe's convolution on the attention's input, 2 seeds | 1.2e-2, 2.4e-2 | 862k | | 1.802-1.817 | |
+| Gated DeltaNet, 4 heads | 1.2e-2 | 867k | 20,992 | 1.928 | 1.865 |
 | the earlier Lobe | 8e-3 to 1.2e-2 | 860k | 134,656 | 1.908-1.919 | 1.768 |
 | Lobe, sparse rectified, 5 seeds | 1.2e-2 | 827k | 67,616 | 1.795 | 1.633 |
 | Lobe, dense squared, 5 seeds | 1.2e-2 | 827k | 67,616 | 1.779 | 1.620 |
+
+Gated DeltaNet (`gdn`) is fla-org's layer in plain torch, chunked: q, k and v through a width-4
+convolution and SiLU, unit keys, Mamba-2's decay, the read normed and gated, an MLP 3.5d wide for
+equal parameters. At 2 heads (`heads2`) its rates read 1.911 (3e-3), 1.881 (6e-3), 1.876
+(1.2e-2) and 1.880 (2.4e-2) carried; 1 head, 70,144 values carried (the Lobe's state), 1.903;
+4 heads, the default, 1.865. The conv transformer
+read 1.843 at 6e-3 and 1.844 at 1.6e-2; squared rectifiers in its MLP cost it 0.027 (1.829).
+Given 2,048 bytes of context at equal bytes a step (batch 8), the length a carried Lobe stream
+trains on, it reads 1.797 (1.2e-2) and 1.804 (6e-3) in 2,048-byte windows: attending further
+back does not buy what the carried memory does.
 
 Representative sparse-path learning curves at equal steps:
 
@@ -265,10 +279,14 @@ Representative sparse-path learning curves at equal steps:
 | Transformer-XL, carried | 3.494 | 2.899 | 2.501 | 2.228 | 2.091 | 1.975 | 1.929 |
 | Lobe, carried | 2.584 | 2.143 | 1.959 | 1.822 | 1.738 | 1.660 | 1.633 |
 
-Reset, in the transformer's own 256-byte windows, the dense squared Lobe leads by 0.116 bits.
-Carried it leads by 0.275, at a quarter of Transformer-XL's state. The sparse-path curve passes
-the transformer's final loss at about step 730, 3.4 times fewer bytes. The dense path's crossing
-step is unmeasured. Within a window the transformer gains nothing past 64 bytes (positions 128-256: 1.859);
+Reset, in the transformer's own 256-byte windows, the dense squared Lobe leads the plain
+transformer by 0.116 bits and the transformer given its convolution by 0.026: the convolution is
+most of the reset lead. Carried it leads the best recurrent baseline, Gated DeltaNet, by 0.245
+bits at a third of the Lobe's state and by 0.283 at equal state. Gated DeltaNet gains 0.063
+carrying its state; the Lobe 0.159, and the Lobe's latch alone read 1.860 (section 1): the
+sparse-keyed fast compartment is the carried lead. The sparse-path curve passes the conv
+transformer's final loss at about step 1,100, 2.3 times fewer bytes (the plain transformer's at
+730). The dense path's crossing step is unmeasured. Within a window the transformer gains nothing past 64 bytes (positions 128-256: 1.859);
 the earlier Lobe read 1.769 at every position of a window, carried, so its memory lead was not
 the window's start. Transformer-XL trained on consecutive chunks does worse than the transformer
 on random windows. Recall costs text 0.1 bits (the earlier layer, at 2e-3, N 320).
@@ -276,7 +294,10 @@ on random windows. Recall costs text 0.1 bits (the earlier layer, at 2e-3, N 320
 **Two sizes.** At d 512, 12,613,384 parameters and a slow width of 2,048, the paired comparison
 at 3e-3 gives sparse reset 1.6237 and carried 1.4602, dense squared 1.6048 and 1.4445. This is
 one seed at 2,500 steps. The 12.9M transformer reads 1.698 at its best measured rate, 2e-3.
-Its other rates give 1.774 at 1e-3, 1.755 at 3e-3, and 2.046 at 6e-3. These are two sizes,
+Its other rates give 1.774 at 1e-3, 1.755 at 3e-3, and 2.046 at 6e-3. Given the convolution it
+reads 1.642 at 2e-3; Gated DeltaNet, 4 heads and 12.9M, 1.728 reset and 1.605 carried at 3e-3,
+one rate each. The dense squared Lobe leads the conv transformer by 0.037 reset and Gated
+DeltaNet by 0.160 carried (0.245 at 827k). These are two sizes,
 not a scaling law or an independent learning-rate search for the dense squared path.
 
 **Trials.** Section 1's table holds the current layer's. On the earlier two-code layer at 2e-3
@@ -361,11 +382,10 @@ the bit front end divides the deep stack's share by the chunk length.
 - *Circuits at step 0.* Induction (predict), integration (the latch), counting (rings) and
   retrieval (recall) are in the layer before training. Carried, the Lobe leads at step 100
   (2.572 against 3.151, both tuned).
-- *Memory carried through training.* 3.2 times fewer bytes than the tuned transformer, at a
-  quarter of Transformer-XL's state (section 5). Reset, in the transformer's own windows, the
-  Lobe leads by 0.09 bits, so part of the lead is the layer itself: the unnormalized slow code
-  and the latch. Whether the memory makes the slow weights specialize in general structure is
-  untested.
+- *Memory carried through training.* 2.3 times fewer bytes than the transformer given the Lobe's
+  convolution (section 5). Reset, that transformer is within 0.026 bits of the Lobe: the
+  convolution, not the layer, is most of the reset lead, and the carried sparse memory the rest.
+  Whether the memory makes the slow weights specialize in general structure is untested.
 - *The slow compartment written, not descended.* W -= beta (sum_t g_t c_t^T) S^-1, with g_t
   backprop's error at the layer's output and S the forgetting covariance of its codes:
   covariance-preconditioned descent, K-FAC's input-side factor (Martens and Grosse 2015), the
@@ -394,8 +414,8 @@ sizes are evidence across the range, not proof at every size between.
 - **Tasks and targets.** enwik8 as bits, in bits per byte, the target the transformer's loss at
   its own budget; the water maze, in return; MNIST from bits, in accuracy.
 - **Baselines**, each tuned independently at an equal trial count (learning rate, warmup): a
-  byte-level transformer, the immediate control; Gated DeltaNet and RWKV-7, the nearest
-  relatives; a tokenized transformer before any claim about practical language training. Each
+  byte-level transformer with the Lobe's convolution (`transformer-c4`), the immediate control;
+  Gated DeltaNet (`gdn`) and RWKV-7, the nearest relatives; a tokenized transformer before any claim about practical language training. Each
   result states which comparison it supports.
 - **Reported separately:** time to quality, bytes to quality, peak memory. Repeated seeds for the
   comparisons that decide the claim.
@@ -524,9 +544,10 @@ works in its place.
    transformer at d 1,024 and cost 0.05 bits at d 128 and 512, so the dense code stays. Next: the
    full-bank copies (F cloned each call) before N_f grows.
 4. **Bits.** Section 3's front end in bits per byte, with the unit swap.
-5. **Scaling** (two points, section 5): the dense squared reset lead is 0.116 at 827k and 0.093 at 12.6M.
-   Next: 0.1M and 100M, with Gated DeltaNet, RWKV-7 and Sparse Delta Memory beside the
-   transformer, each tuned at an equal trial count.
+5. **Scaling** (two points, section 5): the dense squared lead over the conv transformer is
+   0.026 reset at 827k and 0.037 at 12.6M; over Gated DeltaNet carried, 0.245 and 0.160.
+   Next: 0.1M and 100M, with RWKV-7 and Sparse Delta Memory beside them, each tuned at an equal
+   trial count.
 6. **Images.** Two rings per scan, one turned by a column step and one by a row step; CIFAR-10;
    classes added after training, written by the compartments alone, with old classes measured.
 7. **Agents.** Harder memory tasks; a real-time strategy environment, BroodWarBot's game.

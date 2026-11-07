@@ -4,7 +4,7 @@ The layer's equations: [design.md](design.md) section 1.
 
 | To change | Edit |
 |---|---|
-| The Lobe layer and its comparators: transformer, Transformer-XL (`xl256`), LSTM | `lobe/layer.py` |
+| The Lobe layer and its comparators: transformer (`c4`: with the Lobe's convolution), Transformer-XL (`xl256`), Gated DeltaNet (`gdn`), LSTM | `lobe/layer.py` |
 | The GPU kernels: top k and the k-th value, event-based use counts, the sparse delta rule, the linear scan, the quaternion prefix product | `lobe/kernels.py` |
 | A learner's flags (`FLAGS`); the text, persistence, image and agent runs, including captured recurrent actor steps | `lobe/tasks.py` |
 | The structure tests (design.md section 8) | `lobe/structure.py` |
