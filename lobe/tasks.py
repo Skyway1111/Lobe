@@ -49,6 +49,9 @@ FLAGS = {
 }
 FLAGS |= {f"n{n}": {"N": n} for n in (320, 1024, 2048, 4096)}  # the slow code's width
 FLAGS |= {f"f{n}": {"fast_N": n} for n in (128, 256, 512)}  # the compartments' own code (two codes)
+FLAGS |= {f"dv{n}": {"dv": n} for n in (16, 32, 64)}  # the width of the stored values
+FLAGS |= {f"k{n}": {"k": n} for n in (8, 16)} | {f"fk{n}": {"fast_k": n} for n in (4, 8)}
+FLAGS |= {f"r{n}": {"rings": n} for n in (0, 4)} | {f"c{n}": {"conv": n} for n in (0, 2, 8)}
 EVAL = (100, 250, 500, 1000, 1500, 2000)
 
 
@@ -121,12 +124,16 @@ def text(names, data="shakespeare", steps=2500, T=256, batch=64, d=128, layers=4
                 curve.append((s + 1, contiguous(net, va, T) if carry else validate(net, va, T)))
                 net.train()
         wall = time.time() - t0
-        line = f"{data} {name:20s} {params(net):8d} params: reset {validate(net, va, T):.3f}"
+        line = (
+            f"{data} {name:20s} lr {lr:g} seed {seed} {params(net):8d} params: "
+            f"reset {validate(net, va, T):.3f}"
+        )
         if carry or kind == "lobe":
             line += f", carried {contiguous(net, va, T):.3f}"
         print(f"{line} bits a byte, {wall / 60:.1f} min; at steps "
               + ", ".join(f"{a} {b:.3f}" for a, b in curve), flush=True)  # fmt: skip
-        torch.save(net.state_dict(), DATA / f"{data}-{name}.pt")
+        tag = ("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if seed == 0 else f"-seed{seed}")
+        torch.save(net.state_dict(), DATA / f"{data}-{name}{tag}.pt")
 
 
 @torch.no_grad()
@@ -345,10 +352,12 @@ if __name__ == "__main__":
     p.add_argument("--T", type=int, default=256)
     p.add_argument("--batch", type=int, default=64)
     p.add_argument("--amp", action="store_true", help="bf16 autocast")
+    p.add_argument("--lr", type=float, default=2e-3)
+    p.add_argument("--seed", type=int, default=0)
     a = p.parse_args()
     AMP = a.amp
     if a.task == "text":
-        text(a.names, a.data, T=a.T, batch=a.batch)
+        text(a.names, a.data, T=a.T, batch=a.batch, lr=a.lr, seed=a.seed)
     elif a.task == "persist":
         persist(a.names, a.data)
     elif a.task == "mnist":

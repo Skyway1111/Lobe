@@ -34,11 +34,13 @@ def dense(idx, v, N):
 
 class Lobe(nn.Module):
     """design.md section 1. N, k: the code. fast_N, fast_k: the compartments' own code (section
-    2); without them the compartments share the slow code. beta_max 2 gives the compartments'
-    transitions negative eigenvalues."""
+    2); without them the compartments share the slow code. dv: the width of the values the
+    compartments store (F is dv x N). conv: the causal convolution's width, 0 for none. beta_max 2
+    gives the compartments' transitions negative eigenvalues."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
-                 usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256):  # fmt: skip
+                 usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
+                 conv=4):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
@@ -47,14 +49,15 @@ class Lobe(nn.Module):
         self.modes, self.usage, self.rings, self.beta_max = tuple(modes), usage, rings, beta_max
         self.quats = quats
         self.ln = nn.LayerNorm(d)
-        self.conv = nn.Conv1d(d, d, 4, groups=d)  # causal width 4: fed the last 3 inputs first
+        self.cw, dv = conv, dv or d
+        self.conv = nn.Conv1d(d, d, conv, groups=d) if conv > 1 else None  # fed the last cw-1 first
         self.W_e = nn.Linear(d, self.N)
         self.slow = nn.Linear(self.N, d, bias=False)
         self.W_f = nn.Linear(d, fast_N) if fast_N else None
         self.W_q = nn.Linear(d, fast_N or self.N) if "recall" in self.modes else None
-        self.W_u = nn.ModuleDict({m: nn.Linear(d, d, bias=False) for m in self.modes})
+        self.W_u = nn.ModuleDict({m: nn.Linear(d, dv, bias=False) for m in self.modes})
         self.W_b = nn.ModuleDict({m: nn.Linear(d, 1) for m in self.modes})
-        self.W_m = nn.ModuleDict({m: nn.Linear(d, d, bias=False) for m in self.modes})
+        self.W_m = nn.ModuleDict({m: nn.Linear(dv, d, bias=False) for m in self.modes})
         if rings:
             self.W_th = nn.Linear(d, rings)
             self.W_p = nn.Linear(2 * rings, d, bias=False)
@@ -104,13 +107,15 @@ class Lobe(nn.Module):
         return self.W_m[mode](R), new
 
     def forward(self, h, state=None):
-        """state: one entry a compartment, then (the convolution's last 3 inputs, ring phases)."""
+        """state: one entry a compartment, then (the convolution's last inputs, ring phases,
+        quaternions)."""
         nm = len(self.modes)
         tail, phi0, q0 = state[nm] if state else (None, 0.0, None)
         x0 = self.ln(h)
         B, T, d = h.shape
-        xin = torch.cat([x0.new_zeros(B, 3, d) if tail is None else tail, x0], 1)
-        x = x0 + self.conv(xin.transpose(1, 2)).transpose(1, 2)
+        lag = max(self.cw - 1, 0)
+        xin = torch.cat([x0.new_zeros(B, lag, d) if tail is None else tail, x0], 1)
+        x = x0 if self.conv is None else x0 + self.conv(xin.transpose(1, 2)).transpose(1, 2)
         ci = code(self.W_e(x), self.k)
         c = dense(*ci, self.N)
         out = self.slow(c)
@@ -142,7 +147,10 @@ class Lobe(nn.Module):
                 q = qmul(q0, q)
             q_last = q[:, -1:]
             out = out + self.W_r(rotation(q).flatten(2))
-        return h + out, None if state is None else (*news, (xin[:, -3:], phi_last, q_last))
+        return h + out, None if state is None else (
+            *news,
+            (xin[:, xin.shape[1] - lag :], phi_last, q_last),
+        )
 
 
 @torch.autocast("cuda", enabled=False)

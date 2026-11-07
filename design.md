@@ -4,10 +4,10 @@ The general learner after `learning/general.py`. The bar: a unit built from the 
 that reads raw bits; serves an image classifier, a reinforcement-learned game agent and a text
 generator; scales; generalizes by structure rather than by lookup; keeps learning after training;
 and reaches a given quality in less training time than a typical transformer at every size of a
-declared range (section 7). The prototype (0.75-1.15M parameters, bytes rather than bits) learns
-enwik8 in fewer bytes than a transformer at approximately matched persistent state and loses on
-wall time; bits,
-structure and scaling are untested. This document holds the measured reference layer (section
+declared range (section 7). At 860k parameters on bytes, with its memory carried, it learns
+enwik8 to 1.768 bits a byte against a tuned transformer's 1.895, reaching the transformer's loss in
+1.9 times fewer bytes and 1.2 times less compiled time; without the memory it trails by 0.024.
+Bits and scaling are untested. This document holds the measured reference layer (section
 1), the proposed layer that must keep its advantage while winning on time (sections 2-3), the
 measurements, and the build order. The code is `learn2fly/lobe/`: `layer.py` the layer and its
 comparators (Transformer-XL is `xl256`), `tasks.py` the runs of section 5, `structure.py` section
@@ -58,7 +58,8 @@ convolution:
   any length need integer state mod q (stage 8).
 - **Silent start.** Ring and recall readouts start at 1% of the default initialization, so they
   add noise only once reading them pays. Rings read at full scale from the start cost 0.28 bits a
-  character on Tiny Shakespeare.
+  character on Tiny Shakespeare. On enwik8 the rings cost text 0.07 bits even so (section 5's
+  trials), so text runs without them; they serve counting (section 8).
 - **Costs**, a token, with sparse reads: about 4 d^2 for the expansion, d^2/4 the slow read, 2
   d^2 a compartment's projections and 3 k d its state, so about 7 d^2 for predict alone and 7
   more for recall with its query; the state is computed densely, 12 d^2 more a compartment at
@@ -98,7 +99,7 @@ Aso 2014). The anatomy motivates the split; capacity and kernels decide its size
   recurrent state 1.5 d^2, the fast code and recall query 0.5 d^2, the slow code's product-key
   query about 1 d^2 a head, plus chunk overhead; constant in context.
 
-Measured (stage 2) on enwik8 as in section 5, predict only, carried; private state a layer counts
+Measured (stage 2) on enwik8 as in section 5 at 2e-3, predict only, carried; private state a layer counts
 F, use counts, last code, convolution tail and ring phases:
 
 | layer | parameters | private state a layer | reset | carried |
@@ -112,8 +113,7 @@ F, use counts, last code, convolution tail and ring phases:
 Two codes keep the reference's 1.90 at half the private state, and lead it at equal state.
 Widening the slow code adds parameters, not per-stream state; whether that beats a transformer
 of equal parameters is section 7's question. At N_f 256 the compartments' products halve: 12.3 ms
-a step compiled against the transformer's 7.5, and it reaches the transformer's 2,500-step loss by
-step 1,520, so time to that quality is level (18.7 against 18.8 s, compile excluded).
+a step compiled against the transformer's 7.5.
 
 ## 3. Raw bits
 
@@ -158,33 +158,52 @@ d 64 with 2.
 independent 256-byte windows. Carried: trained on 64 streams of 8 consecutive chunks, validation
 read as 16 contiguous streams with every carried state kept.
 
-| model | parameters | state carried a layer (values) | reset | carried |
-|---|---|---|---|---|
-| transformer | 859k | | 1.980 | |
-| transformer, 2.75 times the steps | 859k | | 1.847 | |
-| transformer, 2,048-byte windows, 8 a step | 859k | | 2.072 | |
-| Transformer-XL, cache 256 | 859k | 65,536 | 2.035 | 1.980 |
-| Transformer-XL, cache 512 | 859k | 131,072 | 2.052 | 1.998 |
-| Lobe, predict only | 752k | | 1.991 | |
-| the same, trained carried | 752k | 66,960 | 2.067 | 1.900 |
-| Lobe, predict and recall, N 320 | 852k | | 2.086 | |
+Each model at its best of six learning rates (the trials below); the Lobe is the trimmed layer
+the trials found: predict only, two codes (N_f 256 with 8 active), no phase rings.
+
+| model | learning rate | parameters | state carried a layer (values) | reset | carried |
+|---|---|---|---|---|---|
+| transformer | 1.2e-2 | 859k | | 1.895 | |
+| Transformer-XL, cache 256 | 1.2e-2 | 859k | 65,536 | 1.981 | 1.929 |
+| Lobe | 8e-3 | 860k | 33,664 | 1.919 | 1.768 |
 
 At equal steps:
 
 | steps | 100 | 250 | 500 | 1,000 | 1,500 | 2,000 | 2,500 |
 |---|---|---|---|---|---|---|---|
-| transformer | 3.520 | 2.702 | 2.364 | 2.154 | 2.060 | 1.997 | 1.980 |
-| Transformer-XL, cache 256, carried | 3.737 | 2.911 | 2.461 | 2.201 | 2.083 | 2.007 | 1.980 |
-| Lobe, predict only, carried | 3.034 | 2.509 | 2.270 | 2.071 | 1.967 | 1.913 | 1.900 |
+| transformer | 3.151 | 2.534 | 2.291 | 2.130 | 2.017 | 1.926 | 1.895 |
+| Transformer-XL, carried | 3.494 | 2.899 | 2.501 | 2.228 | 2.091 | 1.975 | 1.929 |
+| Lobe, carried | 2.804 | 2.292 | 2.087 | 1.945 | 1.867 | 1.790 | 1.768 |
 
-At approximately matched persistent state the carried Lobe leads both at every measured
-checkpoint and passes their 2,500-step
-loss before step 1,500: about 1.7 times fewer bytes, with fewer parameters. A transformer gains
-nothing here from a longer cache or window. Compiled, at 14.0 against 7.5 ms a step, it reaches
-that loss in 1.14 times the transformer's time; two codes level it (section 2). Reset, the Lobe matches the transformer; recall costs text
-0.1 bits, confounded with the smaller N. On Tiny Shakespeare at equal steps: the transformer
-2.263; the Lobe (predict only) 2.185; without rings 2.202; without rings or fast compartment
-2.227.
+The Lobe's lead is its carried memory: reset it trails the transformer by 0.024 bits; carried it
+leads by 0.127 at half Transformer-XL's state, reaching the transformer's final loss by about
+step 1,330, 1.9 times fewer bytes, and in 1.2 times less compiled time (11.5 against 7.5 ms a
+step). Transformer-XL trained on consecutive chunks does worse than the transformer on random
+windows. Before the trials every model ran at 2e-3, which favoured the Lobe: the transformer
+1.980, the reference Lobe 1.902 carried, and the leads quoted then (1.7 times fewer bytes) were
+against that untuned transformer. Recall costs text 0.1 bits (at 2e-3, N 320).
+
+**Trials** (enwik8 carried, one seed; seeds differ by 0.003-0.005). Against the two-code layer
+at 2e-3 (1.901):
+
+| change | carried | change | carried |
+|---|---|---|---|
+| no phase rings | 1.829 | rings 4 of 16 | 1.846 |
+| value width 32 (F a quarter) | 1.887 | the same, no rings | 1.851 |
+| value width 64 | 1.893 | value width 16, all smaller | 1.891 |
+| 8 active fast units, not 16 | 1.888 | the same, no rings | 1.832 |
+| 16 active slow units, not 32 | 1.901 | fast code 128 wide | 1.921 |
+| convolution width 2 | 2.037 | none | 2.205 |
+| no rings, convolution 8 | 1.823 | value 32, 8 fast, 16 slow, no rings | 1.878 |
+| learning rate 1e-3 | 1.933 | 4e-3 | 1.924 |
+
+The no-rings layer (8 active fast units) at 1e-3, 2e-3, 3e-3, 4e-3, 6e-3, 8e-3: 1.920, 1.832,
+1.807, 1.787, 1.777, 1.768; the transformer at 1e-3, 2e-3, 4e-3, 8e-3, 1.2e-2, 1.6e-2: 2.067,
+1.980, 1.927, 1.903, 1.895, 1.895. Kept: no rings for text, 8 active fast units, values as
+wide as d. Untried: learning rates above 8e-3 (the Lobe still improving); convolution wider
+than 8; F below 8 bits; the slow code narrower than 512 or sparser without rings; weight decay,
+warmup, batch and chunks a stream for either model; section 8's tests at tuned rates (all at
+3e-3).
 
 **Learning after training.** A validation passage, 4 others (1,024 bytes), the passage again, 64
 times, by the carried predict-only Lobe: the first reading 2.015; the repeat with memory reset
@@ -226,10 +245,10 @@ the bit front end divides the deep stack's share by the chunk length.
 **Bytes to the quality.** Three mechanisms.
 
 - *Circuits at step 0.* Induction (predict), counting (rings) and retrieval (recall) are in the
-  layer before training. Carried, the Lobe leads at step 100 (3.034 against 3.520). Reset, no
+  layer before training. Carried, the Lobe leads at step 100 (2.804 against 3.151, both tuned). Reset, no
   gain is measurable at this scale: at 300 steps on Shakespeare it trails, 2.624 against 2.591.
-- *Memory carried through training.* About 1.7 times fewer bytes at approximately matched state
-  (section 5), the one mechanism measured to pay. Whether it makes the slow weights specialize in
+- *Memory carried through training.* 1.9 times fewer bytes than the tuned transformer, at half
+  Transformer-XL's state (section 5), the one mechanism measured to pay. Whether it makes the slow weights specialize in
   general structure is untested.
 - *The slow compartment written, not descended.* W -= beta (sum_t g_t c_t^T) S^-1, with g_t
   backprop's error at the layer's output and S the forgetting covariance of its codes:
@@ -345,8 +364,9 @@ works in its place.
 1. **Structure** (measured, section 8): not a lookup; depth composes in context; beta stays in
    [0, 1]; counts belong to the rings; quaternion rings track S3.
 2. **Two codes** (measured, section 2): 1.901 at half the private state, 1.871 at equal state.
-3. **Speed** (in progress, benchmarks.md): 27.5 to 17.9 ms a step eager, 14.0 compiled and 12.3
-   with two codes, against the transformer's 10.0 and 7.5. Chunks do not pay at 256 bytes as
+3. **Speed** (in progress, benchmarks.md): the text layer 17.7 ms a step eager and 11.5
+   compiled against the transformer's 10.0 and 7.5; with its memory it reaches the tuned
+   transformer's loss in 1.2 times less compiled time (section 5). Chunks do not pay at 256 bytes as
    separate kernels (more, smaller launches); what remains is one fused kernel: sub-chunks of 64,
    each sub-chunk's (I + diag(beta) A)^-1 by block substitution on tensor cores, F carried between
    sub-chunks in the same kernel (DeltaNet's chunked form), with sparse keys; then product keys
