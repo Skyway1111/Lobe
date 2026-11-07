@@ -1,0 +1,282 @@
+"""The Lobe layer (design.md section 1) and its comparators on one residual-stream interface.
+
+Every layer maps (h, state) to (h, state). state None: no carry; (): start a carry; otherwise the
+last call's, so consecutive chunks match one call over their concatenation.
+"""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+from torch import nn
+
+
+@triton.jit
+def _top(A, IDX, N: tl.constexpr, K: tl.constexpr, R: tl.constexpr):
+    """The k largest of each of R rows a program: the k-th key found by bisecting its 32 bits
+    (float order as int order), ties to the lower index."""
+    rows = tl.program_id(0).to(tl.int64) * R + tl.arange(0, R)
+    offs = tl.arange(0, N)
+    bits = tl.load(A + rows[:, None] * N + offs[None, :]).to(tl.int32, bitcast=True)
+    key = tl.where(bits >= 0, bits, bits ^ 0x7FFFFFFF).to(tl.int64)
+    lo = tl.full((R,), -2147483648, tl.int64)
+    hi = tl.full((R,), 2147483647, tl.int64)
+    for _ in range(32):  # count(key >= lo) >= K > count(key > hi)
+        mid = (lo + hi + 1) >> 1
+        ok = tl.sum((key >= mid[:, None]).to(tl.int32), 1) >= K
+        lo = tl.where(ok, mid, lo)
+        hi = tl.where(ok, hi, mid - 1)
+    above, eq = key > lo[:, None], key == lo[:, None]
+    need = K - tl.sum(above.to(tl.int32), 1)
+    keep = above | (eq & (tl.cumsum(eq.to(tl.int32), 1) <= need[:, None]))
+    pos = tl.cumsum(keep.to(tl.int32), 1) - 1
+    tl.store(IDX + rows[:, None] * K + pos, offs[None, :] + 0 * pos, mask=keep)
+
+
+def top(a: torch.Tensor, k: int) -> torch.Tensor:
+    """Indices of the k largest along the last axis, in no order; 4x torch.topk's speed."""
+    N, rows = a.shape[-1], a.numel() // a.shape[-1]
+    if not (a.is_cuda and a.dtype == torch.float32 and N & (N - 1) == 0 and rows % 4 == 0):
+        return a.topk(k, -1).indices
+    idx = torch.empty(*a.shape[:-1], k, dtype=torch.int64, device=a.device)
+    _top[(rows // 4,)](a.detach().contiguous(), idx, N=N, K=k, R=4)
+    return idx
+
+
+def code(a: torch.Tensor, k: int):
+    """Kenyon cells: the top k of a, rectified, L2-normalized, as (indices, values), each (..., k)."""
+    idx = top(a, k)
+    v = F.relu(a.gather(-1, idx))
+    return idx, v / (v.norm(dim=-1, keepdim=True) + 1e-6)
+
+
+def dense(idx, v, N):
+    return v.new_zeros(*v.shape[:-1], N).scatter_(-1, idx, v)
+
+
+class Lobe(nn.Module):
+    """design.md section 1. N, k: the code. fast_N, fast_k: the compartments' own code (section
+    2); without them the compartments share the slow code. beta_max 2 gives the compartments'
+    transitions negative eigenvalues."""
+
+    def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
+                 usage=True, rings=16, quiet=True, beta_max=1.0, chunk=256):  # fmt: skip
+        super().__init__()
+        self.chunk = chunk
+        self.N = N or 4 * d
+        self.k = k or max(1, self.N // 16)
+        self.fast_k = fast_k or (max(1, fast_N // 16) if fast_N else self.k)
+        self.modes, self.usage, self.rings, self.beta_max = tuple(modes), usage, rings, beta_max
+        self.ln = nn.LayerNorm(d)
+        self.conv = nn.Conv1d(d, d, 4, groups=d)  # causal width 4: fed the last 3 inputs first
+        self.W_e = nn.Linear(d, self.N)
+        self.slow = nn.Linear(self.N, d, bias=False)
+        self.W_f = nn.Linear(d, fast_N) if fast_N else None
+        self.W_q = nn.Linear(d, fast_N or self.N) if "recall" in self.modes else None
+        self.W_u = nn.ModuleDict({m: nn.Linear(d, d, bias=False) for m in self.modes})
+        self.W_b = nn.ModuleDict({m: nn.Linear(d, 1) for m in self.modes})
+        self.W_m = nn.ModuleDict({m: nn.Linear(d, d, bias=False) for m in self.modes})
+        if rings:
+            self.W_th = nn.Linear(d, rings)
+            self.W_p = nn.Linear(2 * rings, d, bias=False)
+        if quiet:  # rings and recall start nearly unread: they add noise only where reading pays
+            with torch.no_grad():
+                if rings:
+                    self.W_p.weight.mul_(0.01)
+                if "recall" in self.modes:
+                    self.W_m["recall"].weight.mul_(0.01)
+
+    def compartment(self, mode, f, c, q, x, st):
+        """One fast compartment over the sequence: delta_t = beta_t (u_t - F_{t-1} key_t),
+        F_t = F_{t-1} + delta_t khat_t^T, solved a chunk at a time (`chunked`). f: the code as (indices, values), c the same dense. Per-unit arithmetic runs on the k
+        active values, matmuls on the dense scatter. st: (F (B, d, N), use counts (B, N), last
+        code) or () or None, as in forward."""
+        (fi, fv), (B, T, N) = f, c.shape
+        if mode == "recall":
+            (ki, kv), key, read = f, c, q
+        else:
+            pi, pv = (
+                st[2]
+                if st
+                else (fi.new_zeros(B, 1, fi.shape[-1]), fv.new_zeros(B, 1, fv.shape[-1]))
+            )
+            ki, kv = torch.cat([pi, fi[:, :-1]], 1), torch.cat([pv, fv[:, :-1]], 1)
+            key, read = dense(ki, kv, N), c
+        n0 = st[1] if st else c.new_zeros(B, N)
+        with torch.no_grad():  # use counts so far, this step's included, at each active unit
+            cum = c.new_zeros(B, T, N).scatter_(-1, ki, (kv > 0).to(c.dtype)).cumsum(1)
+            n = n0.gather(1, ki.flatten(1)).view_as(kv) + 1 + cum.gather(-1, ki)
+        kw = kv / n if self.usage else kv
+        khat = dense(
+            ki, kw / (kv * kw).sum(-1, keepdim=True).clamp_min(torch.finfo(kw.dtype).tiny), N
+        )
+        u = self.W_u[mode](x)
+        beta = self.beta_max * torch.sigmoid(self.W_b[mode](x))
+        R, Fm = chunked(key, khat, read, u, beta, st[0] if st else None, self.chunk, st is not None,
+                        shifted=mode == "predict")  # fmt: skip
+        new = None if st is None else (Fm, n0 + cum[:, -1], (fi[:, -1:], fv[:, -1:]))
+        return self.W_m[mode](R), new
+
+    def forward(self, h, state=None):
+        """state: one entry a compartment, then (the convolution's last 3 inputs, ring phases)."""
+        nm = len(self.modes)
+        tail, phi0 = state[nm] if state else (None, 0.0)
+        x0 = self.ln(h)
+        B, T, d = h.shape
+        xin = torch.cat([x0.new_zeros(B, 3, d) if tail is None else tail, x0], 1)
+        x = x0 + self.conv(xin.transpose(1, 2)).transpose(1, 2)
+        ci = code(self.W_e(x), self.k)
+        c = dense(*ci, self.N)
+        out = self.slow(c)
+        if nm:
+            f = ci if self.W_f is None else code(self.W_f(x), self.fast_k)
+            cf = c if self.W_f is None else dense(*f, self.W_f.out_features)
+            q = None if self.W_q is None else dense(*code(self.W_q(x), self.fast_k), cf.shape[-1])
+        news = []
+        for i, mode in enumerate(self.modes):
+            r, nw = self.compartment(
+                mode, f, cf, q, x, None if state is None else (state[i] if state else ())
+            )
+            out = out + r
+            news.append(nw)
+        phi_last = 0.0
+        if self.rings:  # pure rotations, one phase a ring, selected by this step's own input
+            phi = torch.cumsum(self.W_th(x0), 1) + phi0
+            phi_last = torch.remainder(phi[:, -1:], 2 * math.pi)
+            out = out + self.W_p(torch.cat([phi.cos(), phi.sin()], -1))
+        return h + out, None if state is None else (*news, (xin[:, -3:], phi_last))
+
+
+def chunked(key, khat, read, u, beta, F0, C, carry, shifted=False):
+    """The delta rule over (B, T, .) in chunks of C: within a chunk,
+    (I + diag(beta) A) delta = diag(beta) (u - key F^T) with A_tj = key_t . khat_j for j < t, then
+    F += delta^T khat. shifted: key_t is read_{t-1}, so A and key F^T are the reads' products a row
+    down. Returns each step's read F_t read_t and, if carry, the last F."""
+    B, T, N = key.shape
+    C = min(C, T)
+    n = -(-T // C)
+    if n * C != T:  # zero keys and rates write nothing
+        key, khat, read, u, beta = (
+            F.pad(t, (0, 0, 0, n * C - T)) for t in (key, khat, read, u, beta)
+        )
+    K, Kh, Q, U, Bt = (t.view(B, n, C, -1) for t in (key, khat, read, u, beta))
+    QK = torch.tril(Q @ Kh.transpose(-1, -2))
+    A = (
+        F.pad(QK[..., :-1, :], (0, 0, 1, 0))
+        if shifted
+        else torch.tril(K @ Kh.transpose(-1, -2), -1)
+    )
+    M = torch.eye(C, device=key.device) + Bt * A
+    Fm, Rs = F0, []
+    for c in range(n):
+        if Fm is None:
+            uc, R = U[:, c], 0.0
+        else:
+            R = Q[:, c] @ Fm.transpose(1, 2)
+            KF = (
+                torch.cat([K[:, c, :1] @ Fm.transpose(1, 2), R[:, :-1]], 1)
+                if shifted
+                else K[:, c] @ Fm.transpose(1, 2)
+            )
+            uc = U[:, c] - KF
+        delta = torch.linalg.solve_triangular(
+            M[:, c], Bt[:, c] * uc, upper=False, unitriangular=True
+        )
+        Rs.append(QK[:, c] @ delta + R)
+        if carry or c < n - 1:
+            Fm = (0 if Fm is None else Fm) + delta.transpose(1, 2) @ Kh[:, c]
+    return torch.cat(Rs, 1)[:, :T], Fm
+
+
+def rope(x, start=0):
+    T, half = x.shape[-2], x.shape[-1] // 2
+    freq = 1.0 / (10000 ** (torch.arange(half, device=x.device) / half))
+    ang = (start + torch.arange(T, device=x.device))[:, None] * freq
+    c, s = ang.cos(), ang.sin()
+    a, b = x[..., :half], x[..., half:]
+    return torch.cat([a * c - b * s, a * s + b * c], -1)
+
+
+class Block(nn.Module):
+    """Pre-norm transformer block, rotary positions, MLP 4d. mem > 0 makes it Transformer-XL: a
+    carried state is the last mem keys and values, attended to without gradient."""
+
+    def __init__(self, d, heads=4, causal=True, mem=0):
+        super().__init__()
+        self.h, self.causal, self.mem = heads, causal, mem
+        self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.qkv, self.o = nn.Linear(d, 3 * d), nn.Linear(d, d)
+        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+
+    def forward(self, h, state=None):
+        B, T, d = h.shape
+        q, k, v = self.qkv(self.ln1(h)).view(B, T, 3, self.h, d // self.h).permute(2, 0, 3, 1, 4)
+        new = None
+        if self.mem and state:
+            kp, vp = state
+            M = kp.shape[2]
+            K, V = torch.cat([kp, k], 2), torch.cat([vp, v], 2)
+            mask = torch.ones(T, M + T, dtype=torch.bool, device=h.device).tril(M)
+            y = F.scaled_dot_product_attention(rope(q, M), rope(K), V, attn_mask=mask)
+            new = (K[:, :, -self.mem :].detach(), V[:, :, -self.mem :].detach())
+        else:
+            y = F.scaled_dot_product_attention(rope(q), rope(k), v, is_causal=self.causal)
+            if self.mem and state is not None:
+                new = (k[:, :, -self.mem :].detach(), v[:, :, -self.mem :].detach())
+        h = h + self.o(y.transpose(1, 2).reshape(B, T, d))
+        return h + self.mlp(self.ln2(h)), new
+
+
+class Recurrent(nn.Module):
+    """An LSTM layer on the residual stream, the usual recurrent agent's core."""
+
+    def __init__(self, d):
+        super().__init__()
+        self.ln, self.rnn = nn.LayerNorm(d), nn.LSTM(d, d, batch_first=True)
+
+    def forward(self, h, state=None):
+        return h + self.rnn(self.ln(h))[0], None
+
+
+KINDS = {"lobe": Lobe, "transformer": Block, "lstm": Recurrent}
+
+
+class Net(nn.Module):
+    """inp: vocabulary size (tokens) or feature width (vectors); out: logits a step. bidir: odd
+    layers scan backward; last: the head reads the final step only."""
+
+    def __init__(self, kind, inp, out, d=128, layers=4, tokens=True, bidir=False, last=False, **kw):
+        super().__init__()
+        self.bidir, self.last = bidir, last
+        self.embed = nn.Embedding(inp, d) if tokens else nn.Linear(inp, d)
+        self.layers = nn.ModuleList([KINDS[kind](d, **kw) for _ in range(layers)])
+        self.ln, self.head = nn.LayerNorm(d), nn.Linear(d, out)
+
+    def forward(self, x, states=None):
+        h = self.embed(x)
+        new = []
+        for i, layer in enumerate(self.layers):
+            flip = self.bidir and i % 2 == 1
+            h, s = layer(h.flip(1) if flip else h, None if states is None else states[i])
+            h = h.flip(1) if flip else h
+            new.append(s)
+        z = self.ln(h[:, -1:] if self.last else h)
+        return self.head(z), (new if states is not None else None)
+
+
+def params(m):
+    return sum(p.numel() for p in m.parameters())
+
+
+def cosine(opt, step, total, lr, warm=100):
+    f = (
+        step / warm
+        if step < warm
+        else 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, total - warm)))
+    )
+    for g in opt.param_groups:
+        g["lr"] = lr * max(f, 0.02)

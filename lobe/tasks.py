@@ -1,0 +1,342 @@
+"""The Lobe against its comparators on text, images and game agents (design.md section 5).
+
+    python -m learn2fly.lobe.tasks text --data enwik8 lobe-predict+carry transformer
+    python -m learn2fly.lobe.tasks persist --data enwik8 lobe-predict+carry
+    python -m learn2fly.lobe.tasks mnist lobe transformer
+    python -m learn2fly.lobe.tasks maze lobe lstm transformer
+
+A learner is a kind and flags, `lobe-predict+carry`: FLAGS name the layer's options, `carry`
+trains on consecutive chunks with every state kept, `xl256` is Transformer-XL with that cache.
+"""
+
+# ruff: noqa: T201 - the printed lines are the report
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import math
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils._pytree import tree_map
+
+from learn2fly.lobe.layer import Net, cosine, params
+
+DEV = "cuda"
+DATA = Path("data/lobe")
+torch.backends.cuda.matmul.allow_tf32 = True
+FLAGS = {
+    "nofast": {"modes": ()},
+    "predict": {"modes": ("predict",)},
+    "norings": {"rings": 0},
+    "uniform": {"usage": False},
+    "loud": {"quiet": False},
+    "beta2": {"beta_max": 2.0},
+}
+FLAGS |= {f"n{n}": {"N": n} for n in (320, 1024, 2048, 4096)}  # the slow code's width
+FLAGS |= {f"f{n}": {"fast_N": n} for n in (128, 256, 512)}  # the compartments' own code (two codes)
+EVAL = (100, 250, 500, 1000, 1500, 2000)
+
+
+def variant(name):
+    """'lobe-predict+carry' -> ('lobe', {'modes': ('predict',)}, True); 'xl256' -> a Block."""
+    base, _, flags = name.partition("-")
+    kw, carry = {}, False
+    for f in filter(None, flags.split("+")):
+        if f == "carry":
+            carry = True
+        else:
+            kw |= FLAGS[f]
+    if base.startswith("xl"):
+        return "transformer", {"mem": int(base[2:])}, True
+    return base, kw, carry
+
+
+def detach(states):
+    return tree_map(lambda t: t.detach() if isinstance(t, torch.Tensor) else t, states)
+
+
+# ------------------------------------------------------------------ text
+def corpus(name):
+    """(train, validation, vocabulary): enwik8's raw bytes split at 90M with the next 1M for
+    validation, or Shakespeare's characters split 9:1."""
+    if name == "enwik8":
+        raw = np.frombuffer((DATA / "enwik8").read_bytes(), np.uint8)
+        ids = torch.tensor(raw[:91_000_000].astype(np.int64))
+        return ids[:90_000_000].to(DEV), ids[90_000_000:].to(DEV), 256
+    raw = (DATA / "shakespeare.txt").read_bytes()
+    vocab = sorted(set(raw))
+    ids = torch.tensor([vocab.index(b) for b in raw], dtype=torch.long)
+    cut = int(0.9 * len(ids))
+    return ids[:cut].to(DEV), ids[cut:].to(DEV), len(vocab)
+
+
+def text(names, data="shakespeare", steps=2500, T=256, batch=64, d=128, layers=4, seed=0, lr=2e-3):
+    """Each learner on the same draws; a carried one trains on 8 consecutive chunks a stream and
+    is validated as 16 contiguous streams with its state kept."""
+    tr, va, V = corpus(data)
+    for name in names:
+        kind, kw, carry = variant(name)
+        torch.manual_seed(seed)
+        net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
+        opt = torch.optim.AdamW(net.parameters(), lr, weight_decay=0.05)
+        g = torch.Generator(device=DEV).manual_seed(seed)
+        t0, states, chunk, curve = time.time(), None, 0, []
+        for s in range(steps):
+            cosine(opt, s, steps, lr)
+            if chunk == 0:
+                i = torch.randint(0, len(tr) - 8 * T - 1, (batch,), device=DEV, generator=g)
+                states = [()] * layers if carry else None
+            x = tr[(i + chunk * T)[:, None] + torch.arange(T + 1, device=DEV)]
+            chunk = (chunk + 1) % 8 if carry else 0
+            o, new = net(x[:, :-1], states)
+            states = detach(new)
+            loss = F.cross_entropy(o.flatten(0, 1), x[:, 1:].flatten())
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            opt.step()
+            if s == 50:
+                per = (time.time() - t0) / 51
+                print(
+                    f"  {name}: {per * 1000:.0f} ms a step, projected {per * steps / 60:.1f} min",
+                    flush=True,
+                )
+            if s + 1 in EVAL:
+                curve.append((s + 1, contiguous(net, va, T) if carry else validate(net, va, T)))
+                net.train()
+        wall = time.time() - t0
+        line = f"{data} {name:20s} {params(net):8d} params: reset {validate(net, va, T):.3f}"
+        if carry or kind == "lobe":
+            line += f", carried {contiguous(net, va, T):.3f}"
+        print(f"{line} bits a byte, {wall / 60:.1f} min; at steps "
+              + ", ".join(f"{a} {b:.3f}" for a, b in curve), flush=True)  # fmt: skip
+        torch.save(net.state_dict(), DATA / f"{data}-{name}.pt")
+
+
+@torch.no_grad()
+def validate(net, va, T):
+    """Bits a character on validation in independent chunks of T."""
+    net.eval()
+    n = (len(va) - 1) // T
+    xs, ys = va[: n * T].view(n, T), va[1 : n * T + 1].view(n, T)
+    tot = sum(F.cross_entropy(net(xs[j : j + 32])[0].flatten(0, 1), ys[j : j + 32].flatten(),
+                              reduction="sum").item() for j in range(0, n, 32))  # fmt: skip
+    return tot / (n * T) / math.log(2)
+
+
+@torch.no_grad()
+def contiguous(net, va, T, streams=16):
+    """Bits a character on validation read as 16 contiguous streams, every state carried."""
+    net.eval()
+    per = (len(va) - 1) // streams // T
+    states, tot = [()] * len(net.layers), 0.0
+    for j in range(per):
+        idx = (
+            torch.arange(streams, device=DEV)[:, None] * per * T
+            + j * T
+            + torch.arange(T + 1, device=DEV)
+        )
+        x = va[idx]
+        o, states = net(x[:, :-1], states)
+        tot += F.cross_entropy(o.flatten(0, 1), x[:, 1:].flatten()).item()
+    return tot / per / math.log(2)
+
+
+@torch.no_grad()
+def persist(names, data="shakespeare", gap=4, T=256, pairs=64, seed=0, d=128, layers=4):
+    """Learning after training: a validation passage, `gap` others, the passage again, read with
+    every state carried (no gradient), against the same stream reset every chunk."""
+    _, va, V = corpus(data)
+    kind, kw, _ = variant(names[0])
+    net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
+    net.load_state_dict(torch.load(DATA / f"{data}-{names[0]}.pt"))
+    net.eval()
+    g = torch.Generator().manual_seed(seed)
+    n = (len(va) - 1) // (T + 1)
+    starts = torch.randperm(n, generator=g)[: pairs * (gap + 1)].view(pairs, gap + 1) * (T + 1)
+    seq = torch.stack([torch.stack([va[s0 : s0 + T + 1] for s0 in row[[0, *range(1, gap + 1), 0]]])
+                       for row in starts])  # fmt: skip
+    out = {}
+    for carry in (False, True):
+        states, losses = ([()] * layers if carry else None), []
+        for j in range(gap + 2):
+            o, new = net(seq[:, j, :-1], states)
+            states = new if carry else None
+            losses.append(
+                F.cross_entropy(o.flatten(0, 1), seq[:, j, 1:].flatten()).item() / math.log(2)
+            )
+        out[carry] = losses
+    print(f"persist {names[0]}: first reading {out[False][0]:.3f}; the repeat {gap * T} bytes later, "
+          f"reset {out[False][-1]:.3f}, carried {out[True][-1]:.3f}; the passages between, reset "
+          f"{np.mean(out[False][1:-1]):.3f}, carried {np.mean(out[True][1:-1]):.3f}")  # fmt: skip
+
+
+# ------------------------------------------------------------------ images
+def mnist(names, epochs=3, d=64, layers=4, seed=0):
+    """MNIST as 49 4x4 patches in raster order; the Lobe reads the last step, the transformer
+    (bidirectional) the mean of steps."""
+
+    def load(f, off):
+        return np.frombuffer(gzip.open(DATA / f).read(), np.uint8, offset=off)
+
+    def patches(f):
+        x = torch.tensor(load(f, 16).reshape(-1, 28, 28), dtype=torch.float32) / 255.0
+        return x.view(-1, 7, 4, 7, 4).permute(0, 1, 3, 2, 4).reshape(-1, 49, 16).to(DEV)
+
+    ptr, pte = patches("train-images-idx3-ubyte.gz"), patches("t10k-images-idx3-ubyte.gz")
+    ytr = torch.tensor(load("train-labels-idx1-ubyte.gz", 8), dtype=torch.long, device=DEV)
+    yte = torch.tensor(load("t10k-labels-idx1-ubyte.gz", 8), dtype=torch.long, device=DEV)
+    for name in names:
+        kind, kw, _ = variant(name)
+        kw |= {"causal": False} if kind == "transformer" else {"last": True}
+        torch.manual_seed(seed)
+        net = Net(kind, 16, 10, d=d, layers=layers, tokens=False, **kw).to(DEV)
+        opt = torch.optim.AdamW(net.parameters(), 2e-3, weight_decay=0.05)
+        steps, s, t0 = epochs * (len(ptr) // 128), 0, time.time()
+
+        def logits(x):
+            o = net(x)[0]
+            return o[:, -1] if kind == "lobe" else o.mean(1)
+
+        for _ in range(epochs):
+            for i in torch.randperm(len(ptr), device=DEV).split(128)[:-1]:
+                cosine(opt, s, steps, 2e-3)
+                loss = F.cross_entropy(logits(ptr[i]), ytr[i])
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
+                s += 1
+        net.eval()
+        with torch.no_grad():
+            acc = torch.cat(
+                [logits(pte[j : j + 1000]).argmax(-1) for j in range(0, len(pte), 1000)]
+            )
+        print(f"mnist {name:14s} {params(net):7d} params: test accuracy "
+              f"{(acc == yte).float().mean().item():.4f}, {(time.time() - t0) / 60:.1f} min")  # fmt: skip
+
+
+# ------------------------------------------------------------------ game agents
+class CartPole:
+    """Gym's CartPole, batched on the device; the agent sees position and angle, not velocities."""
+
+    def __init__(self, n):
+        self.n = n
+        self.s = (torch.rand(n, 4, device=DEV) - 0.5) * 0.1
+        self.alive = torch.ones(n, dtype=torch.bool, device=DEV)
+
+    def obs(self):
+        return self.s[:, [0, 2]] * torch.tensor([1.0, 5.0], device=DEV)
+
+    def step(self, a):
+        x, xd, th, thd = self.s.unbind(1)
+        f = (2.0 * a - 1.0) * 10.0
+        ct, st = th.cos(), th.sin()
+        tmp = (f + 0.05 * thd**2 * st) / 1.1
+        tha = (9.8 * st - ct * tmp) / (0.5 * (4.0 / 3.0 - 0.1 * ct**2 / 1.1))
+        xa = tmp - 0.05 * tha * ct / 1.1
+        new = torch.stack([x + 0.02 * xd, xd + 0.02 * xa, th + 0.02 * thd, thd + 0.02 * tha], 1)
+        self.s = torch.where(self.alive[:, None], new, self.s)
+        r = self.alive.float()
+        self.alive = self.alive & (self.s[:, 0].abs() < 2.4) & (self.s[:, 2].abs() < 0.2095)
+        return r
+
+
+class Maze:
+    """A water maze on a 7 x 7 grid: the goal is hidden and moves every episode; reaching it pays 1
+    and puts the agent on a random cell. The agent sees its own cell."""
+
+    S, MOVES = 7, ((0, 1), (0, -1), (1, 0), (-1, 0))
+
+    def __init__(self, n):
+        self.n = n
+        self.goal = torch.randint(0, self.S, (n, 2), device=DEV)
+        self.pos = torch.randint(0, self.S, (n, 2), device=DEV)
+        self.alive = torch.ones(n, dtype=torch.bool, device=DEV)
+
+    def obs(self):
+        return torch.cat(
+            [F.one_hot(self.pos[:, 0], self.S), F.one_hot(self.pos[:, 1], self.S)], 1
+        ).float()
+
+    def step(self, a):
+        self.pos = (self.pos + torch.tensor(self.MOVES, device=DEV)[a]).clamp(0, self.S - 1)
+        hit = (self.pos == self.goal).all(1)
+        jump = torch.randint(0, self.S, (self.n, 2), device=DEV)
+        self.pos = torch.where(hit[:, None], jump, self.pos)
+        return hit.float()
+
+
+ENVS = {"maze": (Maze, 14, 4, 300, 100, 0.95), "cartpole": (CartPole, 2, 2, 200, 200, 0.99)}
+
+
+def agent(names, env="maze", envs=256, d=64, layers=2, seed=0):
+    """Actor-critic; each step reads the observation, last action and last reward."""
+    Env, n_obs, n_act, iters, T, gamma = ENVS[env]
+    for name in names:
+        kind, kw, _ = variant(name)
+        torch.manual_seed(seed)
+        width = n_obs + n_act + 1
+        net = Net(kind, width, n_act + 1, d=d, layers=layers, tokens=False, **kw).to(DEV)
+        opt = torch.optim.Adam(net.parameters(), 1e-3)
+        t0, curve = time.time(), []
+        for it in range(iters):
+            e = Env(envs)
+            obs = torch.zeros(envs, T, width, device=DEV)
+            acts = torch.zeros(envs, T, dtype=torch.long, device=DEV)
+            rew, live = torch.zeros(envs, T, device=DEV), torch.zeros(envs, T, device=DEV)
+            prev = torch.zeros(envs, n_act + 1, device=DEV)
+            with torch.no_grad():
+                for t in range(T):
+                    obs[:, t] = torch.cat([e.obs(), prev], 1)
+                    live[:, t] = e.alive.float()
+                    a = torch.distributions.Categorical(
+                        logits=net(obs[:, : t + 1])[0][:, -1, :n_act]
+                    ).sample()
+                    acts[:, t], rew[:, t] = a, e.step(a)
+                    prev = torch.cat([F.one_hot(a, n_act).float(), rew[:, t, None]], 1)
+                    if not e.alive.any():
+                        break
+            ret, g = torch.zeros_like(rew), torch.zeros(envs, device=DEV)
+            for t in reversed(range(T)):
+                g = rew[:, t] + gamma * g
+                ret[:, t] = g
+            out = net(obs)[0]
+            dist, v = torch.distributions.Categorical(logits=out[..., :n_act]), out[..., n_act]
+            adv = (ret - v).detach()
+            adv = (adv - adv[live > 0].mean()) / (adv[live > 0].std() + 1e-6)
+            loss = (-(dist.log_prob(acts) * adv * live).sum() + 0.5 * (((ret - v) / 20) ** 2 * live).sum()
+                    - 0.01 * (dist.entropy() * live).sum()) / live.sum()  # fmt: skip
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            opt.step()
+            curve.append(rew.sum(1).mean().item())
+            if it == 4:
+                print(
+                    f"  {name}: projected {(time.time() - t0) / 5 * iters / 60:.1f} min", flush=True
+                )
+        print(f"{env} {name:14s} {params(net):6d} params: return over the last 20 iterations "
+              f"{np.mean(curve[-20:]):.2f}, {(time.time() - t0) / 60:.1f} min")  # fmt: skip
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser()
+    p.add_argument("task", choices=("text", "persist", "mnist", "maze", "cartpole"))
+    p.add_argument("names", nargs="*", default=["lobe", "transformer"])
+    p.add_argument("--data", default="shakespeare")
+    p.add_argument("--T", type=int, default=256)
+    p.add_argument("--batch", type=int, default=64)
+    a = p.parse_args()
+    if a.task == "text":
+        text(a.names, a.data, T=a.T, batch=a.batch)
+    elif a.task == "persist":
+        persist(a.names, a.data)
+    elif a.task == "mnist":
+        mnist(a.names)
+    else:
+        agent(a.names, a.task)

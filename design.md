@@ -9,9 +9,9 @@ enwik8 in fewer bytes than a transformer at approximately matched persistent sta
 wall time; bits,
 structure and scaling are untested. This document holds the measured reference layer (section
 1), the proposed layer that must keep its advantage while winning on time (sections 2-3), the
-measurements, and the build order. The prototype lives outside the repository in
-`../l2f-scratch/lobe-review/` (`lobe_net.py` the layer, `tasks.py` every run, `xl_control.py` the
-Transformer-XL control).
+measurements, and the build order. The code is `learn2fly/lobe/`: `layer.py` the layer and its
+comparators (Transformer-XL is `xl256`), `tasks.py` the runs of section 5, `structure.py` section
+8's tests.
 
 ## 1. The reference layer (measured)
 
@@ -55,10 +55,10 @@ convolution:
   character on Tiny Shakespeare.
 - **Costs**, a token, with sparse reads: about 4 d^2 for the expansion, d^2/4 the slow read, 2
   d^2 a compartment's projections and 3 k d its state, so about 7 d^2 for predict alone and 7
-  more for recall with its query; the prototype computes the state densely, 12 d^2 more a
-  compartment at N 4d. A transformer block costs 12 d^2 + 2 T d. Training adds a triangular
-  solve a chunk. Plain PyTorch at 256 bytes: 36 ms a step for predict alone, 79 with recall,
-  against the transformer's 17.
+  more for recall with its query; the state is computed densely, 12 d^2 more a compartment at
+  N 4d. A transformer block costs 12 d^2 + 2 T d. Training adds a triangular solve a chunk. At
+  256 bytes (benchmarks.md): 17.9 ms a step for predict alone, 14.0 compiled, 33.3 with recall,
+  against the transformer's 10.0 and 7.5.
 
 | Part | In the fly | What it is for |
 |---|---|---|
@@ -91,8 +91,22 @@ Aso 2014). The anatomy motivates the split; capacity and kernels decide its size
   recurrent state 1.5 d^2, the fast code and recall query 0.5 d^2, the slow code's product-key
   query about 1 d^2 a head, plus chunk overhead; constant in context.
 
-This is a hypothesis: it inherits the reference's data efficiency (section 5) only by matching
-it (stage 2).
+Measured (stage 2) on enwik8 as in section 5, predict only, carried; private state a layer counts
+F, use counts, last code, convolution tail and ring phases:
+
+| layer | parameters | private state a layer | reset | carried |
+|---|---|---|---|---|
+| one code, N 512 (the reference) | 752k | 66,960 | 2.068 | 1.902 |
+| two codes, N_f 512 | 1,016k | 66,960 | 2.030 | 1.871 |
+| two codes, N_f 256 | 884k | 33,680 | 2.052 | 1.901 |
+| two codes, N_f 256, slow N 2,048 | 2,463k | 33,680 | 1.918 | 1.774 |
+| transformer | 859k | | 1.980 | |
+
+Two codes keep the reference's 1.90 at half the private state, and lead it at equal state.
+Widening the slow code adds parameters, not per-stream state; whether that beats a transformer
+of equal parameters is section 7's question. At N_f 256 the compartments' products halve: 12.3 ms
+a step compiled against the transformer's 7.5, and it reaches the transformer's 2,500-step loss by
+step 1,520, so time to that quality is level (18.7 against 18.8 s, compile excluded).
 
 ## 3. Raw bits
 
@@ -159,8 +173,8 @@ At equal steps:
 At approximately matched persistent state the carried Lobe leads both at every measured
 checkpoint and passes their 2,500-step
 loss before step 1,500: about 1.7 times fewer bytes, with fewer parameters. A transformer gains
-nothing here from a longer cache or window. At 36 against 17 ms a step that is about 0.8 times
-the transformer's speed in wall time. Reset, the Lobe matches the transformer; recall costs text
+nothing here from a longer cache or window. Compiled, at 14.0 against 7.5 ms a step, it reaches
+that loss in 1.14 times the transformer's time; two codes level it (section 2). Reset, the Lobe matches the transformer; recall costs text
 0.1 bits, confounded with the smaller N. On Tiny Shakespeare at equal steps: the transformer
 2.263; the Lobe (predict only) 2.185; without rings 2.202; without rings or fast compartment
 2.227.
@@ -193,19 +207,7 @@ moves every episode; reaching it pays 1 and drops the agent on a random cell; 10
 All three solve CartPole. In the maze the LSTM leads. Predict alone scored 3.92: recall is what
 an agent needs.
 
-**State tracking.** The running sum mod 2 (parity) and mod 5 of a digit stream, predicted every
-step, trained at length 64; ranges over 3 seeds; the Lobe has 140k parameters and the
-transformer 100k.
-
-| model | parity, 64 | 256 | 1,024 | mod 5, 64 | 256 | 1,024 |
-|---|---|---|---|---|---|---|
-| transformer | 0.54-0.56 | 0.51 | 0.50 | 0.83-0.92 | 0.38-0.39 | 0.24-0.25 |
-| Lobe | 1.000 | 0.62-0.68 | 0.53-0.57 | 1.000 | 0.82-1.00 | 0.33-1.00 |
-| Lobe without fast compartments | 1.000 | 0.67-0.84 | 0.50-0.55 | 1.000 | 1.00 | 0.71-1.00 |
-
-The Lobe learns parity on every seed, and the transformer never does. Mod-5 counts stay exact
-at 16 times the training length on most seeds; parity drifts past the training length, because
-a float rotation learned near pi is not pi.
+**State tracking** is measured with the structure tests (section 8).
 
 ## 6. Training time
 
@@ -261,11 +263,55 @@ A lookup table has one key an entry, no learned similarity and no composition. I
 value written at one context is read by every context that shares its units, in proportion to
 the overlap; W_e learns which inputs share units; the slow compartment is the feed-forward's role
 (keys and values, Geva 2021) on a sparse key; depth composes, since a value in layer l is a cue
-in layer l+1; rings count by rule. That permits generalization by structure. It does not show
-that the trained model uses it, and re-reading a passage shows memory. The tests (stage 1):
-held-out combinations of seen parts, renamed symbols, compositions longer than any trained, and
-increment from two examples run at 32 bits, each against a nearest-neighbour memory and an
-associative-memory baseline.
+in layer l+1; rings count by rule. `learn2fly/lobe/structure.py` tests whether the trained model
+uses it: exact answers on what training never showed, d 64 and 2 layers, against a
+nearest-neighbour memory and an associative memory (a fixed random sparse code, read by least
+squares or written by the delta rule) given the same examples. One seed; ranges are 3.
+
+- **combine**: 64 symbols each stand for a hidden byte; 32 operators (bit rotations, with and
+  without reversal and complement); a quarter of the (operator, symbol) pairs held out.
+- **rename**: in context, 6 symbols and a permutation g as pairs (a, g(a)); queries ask g(a) or
+  g(g(a)); trained on half the 256 8-bit codes, tested on the other half.
+- **increment**: in context, two 8-bit demonstrations of a bit-serial rule with one latent bit,
+  then a query run without feedback; trained on every behaviour of the 512 rules but increment's
+  and a held-out tenth. Search over the rules consistent with both demonstrations says what they
+  determine: 0.88 at 32 bits, 0.73 for the held-out rules.
+
+| exact on the unseen split | Lobe | beta to 2 | transformer 107k / 164k | nearest | associative |
+|---|---|---|---|---|---|
+| combine, held-out pairs | 0.64 | 0.64 | 0.42 / 0.63 | 0.00 | 0.00 |
+| rename, one hop, renamed | 0.99 | 0.99 | 1.00 / 1.00 | 1.00 | 0.95 |
+| rename, two hops, trained / renamed symbols | 0.65 / 0.63 | 0.66 / 0.62 | 0.20 / 0.20 | 0.17 | 0.17 |
+| increment, 8 / 32 bits | 0.51 / 0.41 | 0.57 / 0.37 | 0.44 / 0.27 | 0.31 / 0.10 | 0.04 / 0.01 |
+| held-out rules, 8 / 32 bits | 0.59 / 0.36 | 0.62 / 0.38 | 0.59 / 0.13 | 0.43 / 0.18 | 0.41 / 0.20 |
+
+The Lobe has 140-146k parameters; the transformer column gives d 64 / d 80 where they differ.
+With 5 operators every learner memorizes combine; with bytes given as bits a Hamming
+nearest-neighbour vote answers held-out pairs of bit-local maps (0.88): neither is a test.
+
+**Tracking**: the running parity, sum mod 5 and product in S3 (non-abelian), each step
+predicted, trained at length 64; every Lobe is exact at 64 on parity and mod 5.
+
+| model | parity 256 | 1,024 | mod 5, 256 | 1,024 | S3, 64 | 256 |
+|---|---|---|---|---|---|---|
+| transformer | 0.51 | 0.50 | 0.36-0.39 | 0.24-0.25 | 0.22 | 0.18-0.19 |
+| Lobe | 0.55-1.00 | 0.53-0.77 | 0.90-1.00 | 0.37-1.00 | 0.38-1.00 | 0.19-0.67 |
+| beta to 2 | 0.99-1.00 | 0.76-0.93 | 0.68-1.00 | 0.29-0.86 | 0.40-0.42 | 0.19-0.26 |
+| beta to 2, key not usage-divided | 0.96-1.00 | 0.62-0.97 | | | 0.40-1.00 | 0.21-0.53 |
+| without fast compartments | 0.45-0.90 | 0.49-0.53 | 1.00 | 1.00 | 0.29-0.39 | 0.18-0.30 |
+
+What this shows. The trained Lobe is not a lookup: it answers held-out combinations as a
+transformer with more parameters does, where lookups answer none. It composes a map written in
+context with itself, on symbols it never saw, at three times the transformer's rate at either
+size, which answers two hops like lookup: each layer's predict compartment binds a to g(a), and
+the second reads with the first's answer. Renaming costs 0.02. From two demonstrations it runs
+increment at 32 bits on 0.41 of queries, against 0.27-0.33 for the transformers and 0.10 for
+lookup, and half of what the demonstrations determine. Rings count exactly and the fast
+compartments add drift to their counts: mod 5 alone in rings is exact at 16 times the training
+length on every seed. Beta to 2 holds parity to 256 and adds drift to mod 5; S3 is tracked past
+the training length by no variant, and beta to 2 learns it at 64 on 1 of 6 seeds against 2 of 3
+at beta to 1. So the scaled layer keeps beta in [0, 1] and the usage-divided key; counts belong to
+the rings (stage 8).
 
 Relatives. Linear attention is the fast compartment's dense corner: one compartment, dense
 keys, every token written without correction, the state dropped at the window's edge (Schlag
@@ -284,14 +330,13 @@ precision at 100k tokens; the field's fallback is a few attention layers in the 
 Each stage says what it should show. A miss is a diagnosis: find what falls short and what
 works in its place.
 
-1. **Structure**, cheap and first: section 8's tests, and beta in [0, 2] on the tracking tasks.
-   What they show shapes what is scaled.
-2. **Two codes** (section 2) against the reference on enwik8, carried, at matched state: it should
-   keep 1.90.
-3. **Speed.** The compartments on fla's chunked DPLR with identity decay, checked against the
-   prototype's solve on outputs, gradients and carried state; a profile; a sparse kernel only
-   where the profile shows what it must save; product keys for the slow code; `torch.compile`.
-   Target: the transformer's step at 256 bytes.
+1. **Structure** (measured, section 8): not a lookup; depth composes in context; beta stays in
+   [0, 1]; counts belong to the rings.
+2. **Two codes** (measured, section 2): 1.901 at half the private state, 1.871 at equal state.
+3. **Speed** (in progress, benchmarks.md): 27.5 to 17.9 ms a step eager, 14.0 compiled and 12.3
+   with two codes, against the transformer's 10.0 and 7.5. Chunks do not pay at 256 bytes (more,
+   smaller kernels); what remains is a fused sparse compartment kernel and product keys for the
+   slow code. Target: the transformer's step at 256 bytes.
 4. **Bits.** Section 3's front end in bits per byte, with the unit swap.
 5. **Scaling.** Section 7.
 6. **Images.** Two rings per scan, one turned by a column step and one by a row step; a
@@ -307,7 +352,10 @@ works in its place.
 
 ## 10. Open problems
 
-- Exact counting: parity drifts past the training length (stage 8).
+- Exact counting: parity drifts past 256 steps at any beta, and the fast compartments add drift
+  to counts the rings alone keep exact (stage 8).
+- Non-abelian state: S3 is tracked past the training length by no variant, beta to 2 included.
+- Rules from examples: increment from two demonstrations at 0.41, half of what they determine.
 - Images trail the transformer by 1.8 points.
 - Recall costs text 0.1 bits; which compartments each domain needs.
 - Persistent memory forgets only by overwrite: whether that holds a long stream's knowledge, or a
