@@ -44,7 +44,11 @@ convolution:
   one unit-triangular solve per chunk.
 - **Carried state.** Each compartment's F, counts and last code, the convolution's last three
   inputs and the rings' phase (mod 2 pi) carry across chunks, documents and episodes: one call
-  over 512 bytes matches two of 256 to 2e-15 in float64.
+  over 512 bytes matches two of 256 to 2e-15 in float64. F stored in 8 bits between chunks (each
+  row scaled, int8 or e4m3) reads enwik8 as fp32 does (two codes: 1.900 and 1.899 against
+  1.901; every state in bf16, 1.901), a quarter of the bytes; counts and phases, a few hundred
+  values, stay fp32. Training in bf16 (`tasks --amp`: codes, solve and turns kept fp32) costs
+  0.008 bits and is slower at d 128, where TF32 already runs the small products.
 - **Slow compartment.** Learned by backprop; the covariance-preconditioned update tested in
   section 6 is the alternative.
 - **Rings.** Pure rotations with no decay: they count, keep position, integrate paths, and run

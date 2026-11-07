@@ -15,8 +15,14 @@ from torch import nn
 from learn2fly.lobe.kernels import qmul, scan, top
 
 
+def full(t: torch.Tensor) -> torch.Tensor:
+    """fp32 for a 16-bit tensor (autocast's output), anything else as it is."""
+    return t.float() if t.dtype in (torch.bfloat16, torch.float16) else t
+
+
 def code(a: torch.Tensor, k: int):
     """Kenyon cells: the top k of a, rectified, L2-normalized, as (indices, values), each (..., k)."""
+    a = full(a)  # selection and values in fp32 under autocast
     idx = top(a, k)
     v = F.relu(a.gather(-1, idx))
     return idx, v / (v.norm(dim=-1, keepdim=True) + 1e-6)
@@ -120,13 +126,16 @@ class Lobe(nn.Module):
             out = out + r
             news.append(nw)
         phi_last = 0.0
+        x0 = full(x0)  # turns in fp32: a bf16 turn's rounding compounds over every step
         if self.rings:  # pure rotations, one phase a ring, selected by this step's own input
-            phi = torch.cumsum(self.W_th(x0), 1) + phi0
+            with torch.autocast("cuda", enabled=False):
+                phi = torch.cumsum(self.W_th(x0), 1) + phi0
             phi_last = torch.remainder(phi[:, -1:], 2 * math.pi)
             out = out + self.W_p(torch.cat([phi.cos(), phi.sin()], -1))
         q_last = None
         if self.quats:  # quaternion rings: q_t = q_{t-1} exp(w_t), non-commuting turns
-            w = self.W_om(x0).view(B, T, self.quats, 3)
+            with torch.autocast("cuda", enabled=False):
+                w = self.W_om(x0).view(B, T, self.quats, 3)
             a = w.norm(dim=-1, keepdim=True)
             q = scan(torch.cat([a.cos(), w * torch.sinc(a / math.pi)], -1))
             if q0 is not None:
@@ -136,6 +145,7 @@ class Lobe(nn.Module):
         return h + out, None if state is None else (*news, (xin[:, -3:], phi_last, q_last))
 
 
+@torch.autocast("cuda", enabled=False)
 def chunked(key, khat, read, u, beta, F0, C, carry, shifted=False):
     """The delta rule over (B, T, .) in chunks of C: within a chunk,
     (I + diag(beta) A) delta = diag(beta) (u - key F^T) with A_tj = key_t . khat_j for j < t, then
@@ -144,6 +154,7 @@ def chunked(key, khat, read, u, beta, F0, C, carry, shifted=False):
     B, T, N = key.shape
     C = min(C, T)
     n = -(-T // C)
+    u, beta = full(u), full(beta)  # the solve and F in fp32 (bf16 projections upstream)
     if n * C != T:  # zero keys and rates write nothing
         key, khat, read, u, beta = (
             F.pad(t, (0, 0, 0, n * C - T)) for t in (key, khat, read, u, beta)

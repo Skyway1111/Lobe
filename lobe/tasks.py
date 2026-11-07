@@ -28,6 +28,13 @@ from learn2fly.lobe.layer import Net, cosine, params
 
 DEV = "cuda"
 DATA = Path("data/lobe")
+AMP = False  # bf16 autocast: projections and products in bf16; codes, solve and turns in fp32
+
+
+def amp():
+    return torch.autocast("cuda", dtype=torch.bfloat16, enabled=AMP)
+
+
 torch.backends.cuda.matmul.allow_tf32 = True
 FLAGS = {
     "nofast": {"modes": ()},
@@ -96,9 +103,10 @@ def text(names, data="shakespeare", steps=2500, T=256, batch=64, d=128, layers=4
                 states = [()] * layers if carry else None
             x = tr[(i + chunk * T)[:, None] + torch.arange(T + 1, device=DEV)]
             chunk = (chunk + 1) % 8 if carry else 0
-            o, new = net(x[:, :-1], states)
+            with amp():
+                o, new = net(x[:, :-1], states)
+                loss = F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten())
             states = detach(new)
-            loss = F.cross_entropy(o.flatten(0, 1), x[:, 1:].flatten())
             opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -127,7 +135,8 @@ def validate(net, va, T):
     net.eval()
     n = (len(va) - 1) // T
     xs, ys = va[: n * T].view(n, T), va[1 : n * T + 1].view(n, T)
-    tot = sum(F.cross_entropy(net(xs[j : j + 32])[0].flatten(0, 1), ys[j : j + 32].flatten(),
+    with amp():
+        tot = sum(F.cross_entropy(net(xs[j : j + 32])[0].flatten(0, 1).float(), ys[j : j + 32].flatten(),
                               reduction="sum").item() for j in range(0, n, 32))  # fmt: skip
     return tot / (n * T) / math.log(2)
 
@@ -145,8 +154,9 @@ def contiguous(net, va, T, streams=16):
             + torch.arange(T + 1, device=DEV)
         )
         x = va[idx]
-        o, states = net(x[:, :-1], states)
-        tot += F.cross_entropy(o.flatten(0, 1), x[:, 1:].flatten()).item()
+        with amp():
+            o, states = net(x[:, :-1], states)
+        tot += F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten()).item()
     return tot / per / math.log(2)
 
 
@@ -334,7 +344,9 @@ if __name__ == "__main__":
     p.add_argument("--data", default="shakespeare")
     p.add_argument("--T", type=int, default=256)
     p.add_argument("--batch", type=int, default=64)
+    p.add_argument("--amp", action="store_true", help="bf16 autocast")
     a = p.parse_args()
+    AMP = a.amp
     if a.task == "text":
         text(a.names, a.data, T=a.T, batch=a.batch)
     elif a.task == "persist":
