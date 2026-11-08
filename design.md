@@ -296,7 +296,18 @@ and W_f alone gives the Lobe a third (1.770 and 1.608), and on its other matrice
 (1.758 and 1.598). The mean direction is used, not wasted: the expansions' input less a running
 mean, under AdamW, costs 0.05-0.08 (Lobe 1.857 and 1.674, transformer 1.848). Hypothesis: AdamW
 gives the dominant direction the minor directions' share of each step; the check is AdamW's and
-Muon's cumulative updates projected on the input's principal directions.
+Muon's cumulative updates projected on the input's principal directions. Under Muon the fast code's
+rarest tenth of units (active on 0.9% of bytes) gets 0.56-0.58 of the commonest tenth's (7-8%)
+update norm, the slow code's rows nearly even (0.89-1.02); W_f's rows are no more coherent than
+random under Muon (mean |cos| 0.074 against 0.071), 0.17 under AdamW. NorMuon (Li 2025: each output unit's
+update divided by its running root-mean-square, rate 0.05), the trial of that imbalance, changes
+nothing measurable: the Lobe reads 1.758/1.596, 1.753/1.590 and 1.750/1.587 at 6e-3, 1.2e-2 and
+2.4e-2 against Muon's 1.761/1.599, 1.751/1.589 and 1.754/1.590; the conv transformer 1.753,
+1.757 and 1.784 at 1.2e-2, 2.4e-2 and 4.8e-2 against 1.761, 1.747 and 1.783; Gated DeltaNet
+1.897/1.830 against 1.905/1.836. Why: the imbalance does not accumulate. Over the run the
+rarest tenth of fast units' rows travel 0.82-0.94 of the commonest tenth's distance from
+initialization under Muon and 0.90-0.99 under NorMuon, and those units carry 3% of the fast
+code's reads either way. The Lobe's rate under Muon is flat from 1.2e-2 to 2.4e-2.
 
 Representative sparse-path learning curves at equal steps:
 
@@ -585,15 +596,22 @@ stays in the section each item names.
 
 **Next, in order.**
 
-1. The Lobe's learning rate under Muon: 1.2e-2 and 2.4e-2 read alike (section 5).
-2. Separate erase and write gates on F (Gated DeltaNet-2), with Gated DeltaNet becoming Gated
-   DeltaNet-2 beside it: the carried lead is now the Lobe's whole lead (section 5).
-3. A fast code that widens without W_f's parameters, a factored or product key (section 5's
-   trials).
+1. Gated DeltaNet at the Lobe's state under Muon: the carried comparison so far gives it a third
+   of the Lobe's state.
+2. Separate erase and write gates on F (Gated DeltaNet-2), the write/erase ratio bounded (an
+   erase rate near 0 under a positive write rate accumulates without bound), with the
+   disturbance a write causes to unrelated reads measured; Gated DeltaNet becomes Gated
+   DeltaNet-2 beside it.
+3. A fast code addressed by a product of two small codes, at N_f 256 first, then the freed
+   parameters spent (section 5's trials).
 4. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
    share (section 5); consolidation's null (section 6).
-5. Growth when a code fills (section 10's last item): training that gets cheaper as it goes.
-6. Stage 5's scaling points, every model on Muon.
+5. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3
+   (a nonzero) S3, with a = 1 a count mod p; the test for counts mod 7 (section 10).
+6. Growth when a code fills (section 10's last item).
+7. Stage 5's scaling points, every model on the adopted optimizer, with variance-controlled
+   sampling of weight-gradient terms at d 512 and up (an outside review measured the share kept
+   at fixed variance falling from 86% at initialization to 55-65% trained; not yet replicated).
 
 **Stages.**
 
