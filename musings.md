@@ -62,7 +62,9 @@ So the next levers are the degenerate statistics visible now.
     of tokens (0.02 bits by the kindest choice), so a compute policy has to be trained, not found.
 15. A dense key trains sparse. Given all 1,024 addresses, the trained keys concentrate (median
     participation 21 and 6), and the memory is worth what the sparse one is. Top-k imposes what
-    training builds anyway, and its value is the kernel's cost, not the loss.
+    training builds anyway; besides the kernel's cost, it keeps the key's gradient off the stream.
+    The dense key's is 59% of the stream gradient entering layer 2 and noise at the layers below
+    (batch-to-batch cosine 0.007), and costs 0.032 outside the memory (log 49).
 16. A memory grown at serving time keeps its reads at the split (1e-6) and holds a passage 15
     times longer at 64k bytes with 16 times the rows, untrained. On text the same growth helps a
     little at 16 times and hurts at 64: addresses trade retention against what neighbouring
@@ -497,3 +499,21 @@ before it was built, against the candidate (1.718/1.524, seed 0; at d 512 1.553/
    part pays where the state cannot hold the information (a repeat past the window), not where
    weights can (n-grams) or recent bytes decide (nesting); an exact helper is mixed after the
    network, never fed to it.
+49. The dense key's 0.032 outside the memory (section 9's item 3), traced to its gradient. Trained,
+   the dense key sends the stream 12 times the sparse key's gradient, as large as the slow path's
+   and orthogonal to it: 59% of what enters layer 2, half the lower layers' weight gradient, and
+   there noise (batch-to-batch cosine 0.007, the rest 0.066). Reading the stream without gradient,
+   the dense model scores the sparse model's 1.857/1.820 with its reads zeroed (from 1.888/1.850),
+   1.732/1.549 in all, and its memory loses 0.006/0.014 of its worth. The sparse key's stream
+   gradient is 5% of the stream's and worth 0.003 (design.md section 5). Prior: a part's gradient
+   into the shared stream is a cost charged to every layer below, paid only when it carries
+   signal; a sparse key carries it from 8 addresses, a dense one from every address.
+50. Routing a count to the registers that can hold it (section 9's item 5). Not a lottery: 8
+   registers over F_7 alone find mod 7 on 6 seeds of 6 (16 and 24 too), the three primes' bank on
+   4 of 6. In each success one register counts exactly and the other banks' reads can be zeroed
+   free; in the failures none counts, and one seed fits length 64 at 0.93 with a joint code over
+   F_3, F_5 and F_7 that collapses with any bank zeroed. Reads started at 0.01, as rings' and
+   recall's are: mod 7 on 6 of 6, parity, mod 5 and S3 unchanged; only the counting bank's read
+   weights grow (4.4-9.7 against 0.6-2.7). Kept as the default (design.md section 8). Prior: a part
+   that cannot help, read at full weight from the start, lends its random state to an inexact fit;
+   started unread, it is read only once its state pays, and reading does the routing.

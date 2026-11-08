@@ -174,8 +174,10 @@ class Lobe(nn.Module):
         if quats:
             self.W_om = nn.Linear(d, 3 * quats)
             self.W_r = nn.Linear(9 * quats, d, bias=False)
-        if quiet:  # rings and recall start nearly unread: they add noise only where reading pays
+        if quiet:  # rings, registers and recall start nearly unread: read only where reading pays
             with torch.no_grad():
+                for lin in self.W_ar.values():  # read at once, useless ones fit counts inexactly
+                    lin.weight.mul_(0.01)
                 if rings:
                     self.W_p.weight.mul_(0.01)
                 if quats:

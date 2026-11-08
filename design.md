@@ -83,7 +83,8 @@ convolution:
   registers (`bregs`) are the same idea for maps that forget: each step one of keep, flip, clear
   and set, an exact affine scan. Affine registers over F_p (`aregs`) take that to counts modulo
   any prime: a one-hot state, each step one of the p^2 maps s -> a s + b (a and b chosen apart),
-  composed as integer pairs, exact at any length (section 8). Phase rings (one angle a ring, a cumulative sum) remain an option; they
+  composed as integer pairs, exact at any length, read at 0.01 at the start so that the registers
+  that hold a count are the ones read (section 8). Phase rings (one angle a ring, a cumulative sum) remain an option; they
   drift, and whole-step rounding stops them learning. Rings cost text 0.07-0.1 bits, so text runs
   without them.
 - **Carried state.** F, the last code, the latch, the convolution's last three inputs and the
@@ -621,10 +622,19 @@ addresses (normalized, solved densely) reads 1.755/1.570 against 1.723/1.532. It
 the same, 0.133 reset and 0.280 carried with every read zeroed against 0.134 and 0.288, and its
 trained keys concentrate on their own (participation median 21 and 6 of 1,024; the top 8 units
 hold 0.48 and 0.75 of key energy). The lead is the memory's addresses, which training makes
-sparse either way; top-k makes them cheap. The 0.032 the dense model loses lies outside the
-memory, and TF32 is not the cause (1.7549 without it). Hypothesis: the dense key's gradient reaches
-the stream from every address, and noisier lower layers cost the rest; the check is that
-gradient's norm and its cosine with the slow path's, dense against sparse. The sparse-path curve passes the conv
+sparse either way; top-k makes them cheap. The 0.032 the dense model loses outside the memory is
+its key's gradient into the stream (not TF32: 1.7549 without it). Trained, the dense key sends
+layer 2's input 12 times the sparse key's gradient (rms 5.4e-6 against 4.4e-7; the slow code's
+9.4e-6), orthogonal to the slow path's (cosine 0.001 in both): 59% of the stream gradient entering
+layer 2 against 6.5%, and half the latch-only layers' weight gradient against 5%. There it is
+noise: batch to batch its cosine is 0.007 against 0.066 for the rest, and its mean over 8 batches
+sits at the noise floor (1.65e-2 against 4.5e-2 / sqrt 8). With the key reading the stream without
+gradient (W_f still trained; one seed each) the dense model reads 1.732/1.549, and with every read
+zeroed 1.857/1.818, the sparse model's 1.857/1.820: the gap outside the memory closes. What
+remains against the sparse model trained the same way (1.726/1.535) is the dense memory, worth
+0.006/0.014 less once its key cannot shape the stream (0.125/0.269 against 0.130/0.283). The sparse
+key's stream gradient is worth 0.003/0.003, all through its memory: top-k confines the key's
+gradient, as its work, to the addresses it reads. The sparse-path curve passes the conv
 transformer's final loss at about step 1,100, 2.3 times fewer bytes (the plain transformer's at
 730). The dense path's crossing step is unmeasured. Within a window the transformer gains nothing past 64 bytes (positions 128-256: 1.859);
 the earlier Lobe read 1.769 at every position of a window, carried, so its memory lead was not
@@ -1201,21 +1211,33 @@ own softmax over p (2p logits, the softmaxes' outer product the soft map's weigh
 pairs, (a2, b2) o (a1, b1) = (a2 a1, a2 b1 + b2), so the scan carries two integers a register, and
 the backward is a gather: the gradient at a state goes back through the chosen map as lam_{t-1}(j)
 += lam_t(a j + b), and an operation's is lam_t(a s_{t-1} + b) (`Affine`, from an outside review):
-exact at any length, as 2I is. Trained at 64 as above, 3 seeds, `lobe2-norings`:
+exact at any length, as 2I is. Trained at 64 as above, `lobe2-norings`, 3 seeds (6 for the three
+primes' rows):
 
 | model | parity 1,024 | mod 5, 1,024 | S3, 1,024 | mod 7, 64 | 256 | 1,024 |
 |---|---|---|---|---|---|---|
 | 16 quaternion rings in 2I (`lobe2-icos`) | 1.00 | 0.93-1.00 | 1.00 | 0.33-0.37 | 0.18-0.21 | 0.16 |
-| 16 registers over F_7 (`+aff7`) | 1.00 | 0.21-0.33 | 0.34-0.35 | 1.00 | 1.00 | 1.00 |
-| 8 each over F_3, F_5 and F_7 (`+aff357`) | 1.00 | 1.00 | 1.00 | 0.19-1.00 | 0.16-1.00 | 0.15-1.00 |
+| 16 registers over F_7 (`+aff7`), read from the start | 1.00 | 0.21-0.33 | 0.34-0.35 | 1.00 | 1.00 | 1.00 |
+| 8 each over F_3, F_5 and F_7, read from the start | 1.00 | 1.00 | 0.99-1.00 | 0.19-1.00 | 0.16-1.00 | 0.15-1.00 |
+| the same, started nearly unread (`+aff357`) | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 | 1.00 |
 
 2I has no element of order 7. F_7's affine group AGL(1, 7) has none of order 5, and its quotient by
 the translations is abelian, so S3 does not embed in it; AGL(1, 3) is S3. Each failure is a group
-that cannot hold the count. Three primes' registers hold parity, mod 5 and S3 on every seed but mod
-7 on one of three. Hypothesis: the controller must route the count to the 8 registers over F_7
-among 24; the check is the failed seeds' F_7 states against the count. One softmax over the p^2
-maps, each map's p x p 0/1 matrix multiplied in the scan, read the same on every row (`+aff7` mod 5
-0.20-0.23; `+aff357` mod 7 on one seed of three) at 236-251k parameters against 178-181k, and as
+that cannot hold the count. Read from the start, three primes' registers find mod 7 on 4 seeds of
+6, where 8 registers over F_7 alone find it on 6 of 6, as do 16 and 24: not a lottery over the
+registers that can count. In each success one F_7 register counts (a = 1 and b = c x on every step)
+and zeroing the other banks' reads costs nothing; in the failures none does (the best register's
+state names the count on 0.15-0.17 of steps, chance 0.15). One failed seed reads 0.93 at 64 and
+0.20 at 1,024 from a joint code over layer 0's three banks, at chance with any one zeroed; the
+other stalls at 0.19, one F_7 register adding c x on 71% of steps. Registers that cannot hold the
+count, read at full weight from the first step, give the network an inexact fit to the training
+length. Started nearly unread, as rings and recall are (reads times 0.01, `quiet`), the bank finds
+mod 7 on 6 seeds of 6 and holds parity, mod 5 and S3 on 6 of 6 (16 over F_7: mod 7 on 6 of 6). The
+counting bank's read weights grow to 4.4-9.7 while the others' stay at 0.6-2.7, where read from
+the start every bank's end near 4: the reads route the count to the registers that hold it. One
+softmax over the p^2 maps, each map's p x p 0/1 matrix multiplied in the scan, read the same on
+every row (`+aff7` mod 5 0.20-0.23; `+aff357` read from the start, mod 7 on one seed of three) at
+236-251k parameters against 178-181k, and as
 pairs its forward and backward are identical to 1e-15 in float64: 5.7 times faster forward and
 backward at the tests' shape, 21 times forward at length 1,024. A mod 7 run takes 48 s against
 2I's 37 (three workers; as matrix products 2.8 times 2I's time).
@@ -1263,12 +1285,8 @@ stays in the section each item names.
    ms a step there (38 minutes for 10,000 steps), so its chunked solve as a kernel comes first;
    and whether the lead narrows on past four times.
 2. The 100M point, its projection stated before it starts (deferred).
-3. The dense key's 0.032 outside the memory: the stream gradient's norm and its cosine with the
-   slow path's, dense against sparse (section 5).
-4. Sparse Delta Memory on the sparse kernel, decay on the written slots added to `sparse_delta`:
+3. Sparse Delta Memory on the sparse kernel, decay on the written slots added to `sparse_delta`:
    its dense solve costs 383 ms a step at 0.9M and cannot run at 12.9M (section 5).
-5. Routing a count to the registers that can hold it: registers over three primes find mod 7 on
-   one seed of three (section 8).
 
 **Stages.**
 
@@ -1294,8 +1312,9 @@ stays in the section each item names.
 7. **Agents**, partial: CartPole and the water maze (section 5). Open: harder memory tasks; a
    real-time strategy environment, BroodWarBot's game.
 8. **Exact rings**, done (section 8): quaternion rings snapped to 2I count and permute exactly at
-   any length, and affine registers over F_p count mod p (mod 7 exact, where 2I fails). Open:
-   one bank for every count, and nesting.
+   any length, and affine registers over F_p count mod p (mod 7 exact, where 2I fails); one bank
+   over F_3, F_5 and F_7, its reads started nearly unread, holds parity, mod 5, S3 and mod 7 on
+   every seed. Open: composite moduli, and nesting.
 9. **Teachers in place of backprop after training**, not started: the slow compartment keeps
    learning online from a local error (synthetic gradients, the dopamine neurons' role). The
    identity path, measured as a trainer from scratch (section 6), is its candidate error.
@@ -1311,10 +1330,10 @@ Research questions not yet in section 9's queue.
 - One configuration: forgotten counts serve rename and recall and are neutral on text, signed keys
   serve only recall, Boolean registers held-out rules but not increment; which parts each domain
   needs, and a learned choice between them.
-- Counts by any group: affine registers over F_p count mod p exactly (section 8), but registers
-  over several primes find a count on one seed of three. Routing a count to the registers that can
-  hold it, and composite moduli through several primes (mod 6 over F_2 and F_3) or a multiplier of
-  that order (Z_9 inside F_19's), are untested. One group holding every count, PSL(2, F_29) chosen
+- Counts by any group: affine registers over F_p count mod p exactly, and a bank over several
+  primes finds each prime's count once its reads start nearly unread, the reads routing the count
+  to the registers that hold it (section 8). Composite moduli through several primes (mod 6 over
+  F_2 and F_3) or a multiplier of that order (Z_9 inside F_19's) are untested. One group holding every count, PSL(2, F_29) chosen
   by four shears, learns none: its controller gets no gradient toward an element's order (section
   8).
 - Recall at scale: capacity follows N_f (section 8); 100k tokens of distinct facts need N_f in the
