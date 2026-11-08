@@ -466,14 +466,12 @@ KINDS = {"lobe": Lobe, "transformer": Block, "lstm": Recurrent, "gdn": GatedDelt
 
 class Net(nn.Module):
     """inp: vocabulary size (tokens) or feature width (vectors); out: logits a step. bidir: odd
-    layers scan backward; last: the head reads the final step only. ident: identity-path credit
-    (qlabs Noise): each layer reads a detached stream, so it learns from the top stream's error
-    alone, never chained back through the layers above it."""
+    layers scan backward; last: the head reads the final step only."""
 
     def __init__(self, kind, inp, out, d=128, layers=4, tokens=True, bidir=False, last=False,
-                 hash_from=0, ident=False, **kw):  # fmt: skip
+                 hash_from=0, **kw):  # fmt: skip
         super().__init__()
-        self.bidir, self.last, self.ident = bidir, last, ident
+        self.bidir, self.last = bidir, last
         self.embed = nn.Embedding(inp, d) if tokens else nn.Linear(inp, d)
         self.layers = nn.ModuleList([KINDS[kind](d, **kw, **({"hash": False} if i < hash_from else {}))
                                      for i in range(layers)])  # fmt: skip
@@ -484,10 +482,7 @@ class Net(nn.Module):
         new = []
         for i, layer in enumerate(self.layers):
             flip = self.bidir and i % 2 == 1
-            hin = h.flip(1) if flip else h
-            h, s = layer(hin.detach() if self.ident else hin, None if states is None else states[i])
-            if self.ident:  # the layer's increment, the stream passed through as the identity
-                h = hin + (h - hin.detach())
+            h, s = layer(h.flip(1) if flip else h, None if states is None else states[i])
             h = h.flip(1) if flip else h
             new.append(s)
         z = self.ln(h[:, -1:] if self.last else h)

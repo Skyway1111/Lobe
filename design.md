@@ -313,8 +313,12 @@ Learning rates, carried for the earlier no-rings layer, reset for the transforme
 
 The current layer runs at 1.2e-2 (unnormalized and uniform at 8e-3: 1.721, at 1.2e-2: 1.713).
 Seed 0 of the dense squared layer, 1.778 reset and 1.617 carried at 1.2e-2: 1.779 and 1.617 at
-1.6e-2; the convolution 8 wide, 1.782 and 1.620. Untried: weight decay, warmup and batch for
-either model; a fast compartment in more layers of a deeper stack.
+1.6e-2; the convolution 8 wide, 1.782 and 1.620. The fast code 512 wide, 1.774 and 1.603 (893k
+parameters), 1,024 wide 1.770 and 1.593 (1,025k): capacity pays carried. At equal parameters, the
+slow code narrowed to pay for W_f, 1.784 and 1.613 (512, slow 384) and 1.811 and 1.631 (1,024,
+slow 256): W_f's parameters cost the slow code what the capacity gains, so a fast code that widens
+without them (a factored or product key) is the open test. Untried: weight decay, warmup and
+batch for either model; a fast compartment in more layers of a deeper stack.
 
 **Learning after training.** A validation passage, 4 others (1,024 bytes), the passage again, 64
 times, five-seed means: sparse first reading 1.739, repeat carried 1.572, passages between
@@ -396,11 +400,17 @@ the bit front end divides the deep stack's share by the chunk length.
   residual stream overshoot by their count). Faster off the start, equal after: no advantage kept
   in these runs. At large N only budgeted approximations of S will be tested (section 2).
 - *Credit without chaining.* Each layer reads a detached stream and learns from the top stream's
-  error alone (`ident`, the identity path of qlabs' Noise, where forward-only credit beats Adam
+  error alone (the identity path of qlabs' Noise, where forward-only credit beats Adam
   on its 37.7M transformer at under one token a parameter): a broadcast teacher, as the dopamine
   neurons are. At 4 layers it costs 0.2 bits on both models: the Lobe 2.002 reset and 1.880
   carried against 1.778 and 1.617, the conv transformer 1.998 against 1.802. Lower layers lose
   the features the layers above want; the carried memory still gains 0.12.
+- *Consolidation.* Every stream's F starts from a shared F_0, learned by backprop and moved each
+  step toward the batch's mean final F (Reptile with the delta rule as its inner loop: the fast
+  compartments' short-term memory consolidated, forward-only). With F_0's 65k parameters added,
+  1.780 and 1.617 against 1.778 and 1.617; at equal parameters (slow code 384), 1.792-1.793 and
+  1.627-1.632 for backprop alone and time constants of 10 and 100 steps, no gap growing along the
+  curve. What streams hold in common, the slow weights already learn.
 
 **Wall per multiply-add.** The sparse kernel (stage 3): a compiled step at d 128 is 6.98 ms
 against the transformer's 7.36, so the Lobe reaches the transformer's final loss in 3.4 times less
