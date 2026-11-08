@@ -10,6 +10,8 @@ Where loss comes from and the levers it suggests: [musings.md](musings.md).
 
 ## Working rules
 
+- Commit straight to `main`, the only branch; no `master`.
+
 - A measurement goes in design.md (speed in benchmarks.md), replacing what it supersedes. History
   lives in git.
 - Every part, width and number is on trial for size and speed: before a choice is kept, ask why
