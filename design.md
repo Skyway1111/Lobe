@@ -373,7 +373,10 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   compatible one by a third. Re-running a chunk with one write's rate at 0, a layer-2 write's net
   effect on the bytes after it is about the same (+0.114 bits against +0.108) but arrives later,
   91% of it after its own chunk against 32%: associations the others no longer overwrite serve
-  reads hundreds of bytes on. In both models about half the writes (0.44-0.54) do net harm.
+  reads hundreds of bytes on. In both models about half the writes (0.44-0.54) do net harm. The
+  memory's gain over the same model reset is set within two chunks and flat to the end of the
+  62.5k-byte streams (2,048 x 16: 0.167 in chunk 1, 0.195 in chunks 2-8, 0.168-0.194 after;
+  256 x 128: 0.154, 0.175, 0.152-0.168): a window of the last 1-2k bytes, nothing older adding.
 - Allotting state by layer is flat: layer 2 4,096 x 16 with layer 3 the latch alone, 2,048 x 24
   with 1,024 x 16, 4,096 x 12 with 1,024 x 16, and the mirror 1,024 x 16 with 2,048 x 24, at
   equal state and parameters, read 1.740-1.747 and 1.564-1.572 (one seed each), within the even
