@@ -679,10 +679,9 @@ stays in the section each item names.
 
 **Next, in order.**
 
-1. The sparse delta kernel on int8 rows: gather, dequantize, write and requantize only the k rows
+1. musings.md's levers, in its order: the credit horizon matched to the memory's first.
+2. The sparse delta kernel on int8 rows: gather, dequantize, write and requantize only the k rows
    a step touches, with the full-bank copies (stage 3's open item), so int8 state costs no time.
-2. Half the writes do net harm (section 5): whether a write rate can learn which, the check
-   being the counterfactual harm of the writes it suppresses.
 3. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
    share (section 5); consolidation's null (section 6).
 4. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3

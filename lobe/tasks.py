@@ -197,10 +197,12 @@ def text(
     lr=2e-3,
     chunks=8,
     jump=0.0,
+    window=256,
 ):
-    """Each learner on the same draws; a carried one trains on `chunks` consecutive chunks a stream
-    and is validated as 16 contiguous streams with its state kept. jump: the chance a stream moves
-    to a random place at a chunk's start, its state kept, so a context switch is seen in training."""
+    """Each learner on the same draws; a carried one trains on `chunks` consecutive chunks of T a
+    stream and is validated as 16 contiguous streams with its state kept. jump: the chance a stream
+    moves to a random place at a chunk's start, its state kept, so a context switch is seen in
+    training. window: the validation windows and chunks, apart from the training span T."""
     tr, va, V = corpus(data)
     for name in names:
         kind, kw, carry = variant(name)
@@ -239,20 +241,21 @@ def text(
                     flush=True,
                 )
             if s + 1 in EVAL:
-                curve.append((s + 1, contiguous(net, va, T) if carry else validate(net, va, T)))
+                curve.append((s + 1, contiguous(net, va, window) if carry else validate(net, va, window)))
                 net.train()
         wall = time.time() - t0
         line = (
             f"{data} {name:20s} lr {lr:g} seed {seed} d {d} batch {batch} {params(net):8d} params: "
-            f"reset {validate(net, va, T):.3f}"
+            f"reset {validate(net, va, window):.3f}"
         )
         if carry or kind == "lobe":
-            line += f", carried {contiguous(net, va, T):.3f}"
+            line += f", carried {contiguous(net, va, window):.3f}"
         print(f"{line} bits a byte, {wall / 60:.1f} min; at steps "
               + ", ".join(f"{a} {b:.3f}" for a, b in curve), flush=True)  # fmt: skip
         tag = (("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if seed == 0 else f"-seed{seed}")
                + ("" if chunks == 8 else f"-ch{chunks}") + ("" if not jump else f"-jump{jump:g}")
-               + ("" if d == 128 else f"-d{d}") + ("" if batch == 64 else f"-b{batch}"))  # fmt: skip
+               + ("" if d == 128 else f"-d{d}") + ("" if batch == 64 else f"-b{batch}")
+               + ("" if T == 256 else f"-T{T}"))  # fmt: skip
         torch.save(net.state_dict(), DATA / f"{data}-{name}{tag}.pt")
 
 
@@ -543,6 +546,7 @@ if __name__ == "__main__":
     p.add_argument("--chunks", type=int, default=8, help="consecutive chunks a carried stream")
     p.add_argument("--jump", type=float, default=0.0, help="chance a stream jumps at a chunk")
     p.add_argument("--d", type=int, default=128, help="width")
+    p.add_argument("--window", type=int, default=256, help="validation windows and chunks")
     a = p.parse_args()
     AMP = a.amp
     if a.task == "text":
@@ -556,6 +560,7 @@ if __name__ == "__main__":
             chunks=a.chunks,
             jump=a.jump,
             d=a.d,
+            window=a.window,
         )
     elif a.task == "persist":
         persist(a.names, a.data, lr=a.lr, jump=a.jump)

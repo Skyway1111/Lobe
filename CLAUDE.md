@@ -6,6 +6,7 @@ at matched size and training time.
 The bar, where the layer stands and the build order: [design.md](design.md). 
 Code:[architecture.md](architecture.md). 
 Speed: [benchmarks.md](benchmarks.md).
+Where loss comes from and the levers it suggests: [musings.md](musings.md).
 
 ## Working rules
 
