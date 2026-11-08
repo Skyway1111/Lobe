@@ -123,7 +123,7 @@ Reproduce the text candidate with
 Seeds 0 to 4 form the paired comparison. Omit `+square+kall` for its baseline. Raw trial results
 and checkpoints are in `data/research-nov7/`. The current text candidate, Muon and the
 product-keyed fast memory (section 5):
-`python -m lobe.tasks text lobe-predict+f2048+pk32x64+fdv16+fk8+r0+raw+uniform+latch+h2+b16+n512+square+kall+carry --data enwik8 --lr 0.012`.
+`python -m lobe.tasks text lobe-predict+f2048+pk32x64+fdv16+fk8+r0+raw+uniform+latch+h2+b16+n512+square+kall+carry --data enwik8 --lr 0.012 --T 1024 --batch 16 --chunks 2`.
 
 **What training builds.** The earlier layer (one normalized code, usage-divided keys, the fast
 compartment in every layer, 1.768 carried) was taken apart on enwik8's validation. Its fast code
@@ -377,6 +377,18 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   memory's gain over the same model reset is set within two chunks and flat to the end of the
   62.5k-byte streams (2,048 x 16: 0.167 in chunk 1, 0.195 in chunks 2-8, 0.168-0.194 after;
   256 x 128: 0.154, 0.175, 0.152-0.168): a window of the last 1-2k bytes, nothing older adding.
+- Gradient spans longer than the 256-byte chunk, at equal bytes a step and the same wall time
+  (`--T 1024 --batch 16 --chunks 2`): carried 1.552-1.556 on three seeds against 1.563-1.567,
+  0.011 better (512 x 32: 1.557; 2,048 x 8 with no state carried between steps: 1.556), reset
+  unchanged. The prediction that writes would learn to last is refuted: a layer-2 write's
+  benefit arrives sooner (within its chunk +0.032 against +0.010, after it +0.042 against
+  +0.104), the share of writes that help is unchanged (0.51-0.55), and the memory's gain rises
+  about 0.01 at every depth without extending its window (0.177, 0.201, 0.207 by chunks 1, 2-8,
+  8-32). What moved: the two fast memories together are worth 0.309 against 0.295, the gain, and
+  they cover for each other twice as much (zeroing both costs 0.076 more than zeroing each, against
+  0.038), so either alone looks less critical (layer 2 0.180 against 0.211). The latch is a local
+  mixer, not a long memory: its time constants have median 4 steps in every layer, at most 4% past
+  256, under either span, and layer 0's is worth 0.22-0.30 bits.
 - Allotting state by layer is flat: layer 2 4,096 x 16 with layer 3 the latch alone, 2,048 x 24
   with 1,024 x 16, 4,096 x 12 with 1,024 x 16, and the mirror 1,024 x 16 with 2,048 x 24, at
   equal state and parameters, read 1.740-1.747 and 1.564-1.572 (one seed each), within the even

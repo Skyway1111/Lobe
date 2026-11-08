@@ -41,6 +41,11 @@ So the next levers are the degenerate statistics visible now.
 9. Gated DeltaNet gets worse with more state at equal parameters: one write rate over a large state
    costs more than the state gives. Independent write decisions over slices of state are worth more
    than size; the Lobe's per-channel write gate helps only when it depends on the input.
+10. The latch, built as a gated integrator, trains into a local mixer: median time constant 4
+    steps in every layer. With the convolution, the two strongest parts mix the last few bytes.
+11. Longer gradient spans help (0.011 carried) but not as predicted: writes do not learn to last,
+    and the harmful half of writes stays. The two layers' memories instead learn to cover for each
+    other. Surprise 2 is not what keeps writes harmful.
 
 ## A training step
 
@@ -53,19 +58,19 @@ horizon and writes half the time to no purpose.
 
 ## Levers, by how directly an observation drives them
 
-1. The credit horizon matched to the memory's: longer gradient spans at the same bytes a step (512
-   x 32, 1,024 x 16). Surprises 2, 1, 3. Decided by carried loss and by the harmful-write fraction
-   and the depth curve moving.
+1. Tried: 1,024-byte spans, adopted (0.011 carried, design.md section 5); the mechanism was not
+   the one predicted (surprise 11).
 2. The write rate given the memory's own surprise, |u - F k|, already in the kernel's registers in
    predict mode: write on prediction error, as dopamine neurons teach. Fewer needless writes let
-   associations outlive the 2k window. Surprises 1, 3. Needs the kernel: beta becomes a function of
-   the state.
+   associations outlive the 2k window. Surprises 1, 3, 11: with the horizon ruled out, the write
+   rate's blindness to the memory's state is the leading explanation of the harmful half. Needs
+   the kernel: beta becomes a function of the state.
 3. int8's saved bytes spent on addresses: 8,192 x 16 in int8 is today's 264 KiB a stream. Surprises
    5, 3. Returns are diminishing (1,024 to 2,048 gave 0.006).
 4. Several narrow memories a layer, each with its own key and rate (2 of 1,024 x 16 at equal
    state): a harmful write in one leaves the other's associations alone. Surprises 9, 1.
 5. The front end: a convolution on the fast key's path, a gated local mix, one on the write-back.
-   Surprise 6.
+   Surprises 6, 10.
 6. More active units where addresses are many (16 of 2,048): 4 hurt at 256 and 1,024, so graded
    similarity matters, and at 2,048 the overlap is low. Surprise 5.
 7. The memory lower in the stack (layers 1-2 or 1-3): layer 2's is the valuable one and feeds the
