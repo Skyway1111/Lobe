@@ -53,7 +53,9 @@ convolution:
   Its code can be product-keyed (`pk`): unit (i, j) of an m1 x m2 grid scored a_i + b_j, the
   top k found among each side's top k without forming the grid; with F's values from their own
   narrower map (`fast_dv`, the latch keeping d), 2,048 units 16 values wide hold today's state
-  at equal parameters and read 0.027 better carried (section 5).
+  at equal parameters and read 0.027 better carried (section 5). Split into independent memories
+  (`fast_heads`, each its own key, values and rate), four of 1,024 x 16 read 0.023 better again
+  at twice the values, about half today's bytes in int8 (section 5).
 - **Latch.** What training built for itself out of the fast compartment (below), given its own
   gate a value dimension, its own output map and a read gate, as the fast read has; a parallel
   linear scan (`kernels.lscan`). Its time constants start log-uniform over 1 to 256 steps.
@@ -123,7 +125,7 @@ Reproduce the text candidate with
 Seeds 0 to 4 form the paired comparison. Omit `+square+kall` for its baseline. Raw trial results
 and checkpoints are in `data/research-nov7/`. The current text candidate, Muon and the
 product-keyed fast memory (section 5):
-`python -m lobe.tasks text lobe-predict+f2048+pk32x64+fdv16+fk8+r0+raw+uniform+latch+h2+b16+n512+square+kall+carry --data enwik8 --lr 0.012 --T 1024 --batch 16 --chunks 2`.
+`python -m lobe.tasks text lobe-predict+f1024+pk32+fdv64+fh4+pkr16+fk8+r0+raw+uniform+latch+h2+b16+n500+square+kall+carry --data enwik8 --lr 0.012 --T 1024 --batch 16 --chunks 2`.
 
 **What training builds.** The earlier layer (one normalized code, usage-divided keys, the fast
 compartment in every layer, 1.768 carried) was taken apart on enwik8's validation. Its fast code
@@ -389,6 +391,42 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   0.038), so either alone looks less critical (layer 2 0.180 against 0.211). The latch is a local
   mixer, not a long memory: its time constants have median 4 steps in every layer, at most 4% past
   256, under either span, and layer 0's is worth 0.22-0.30 bits.
+- Several independent memories a layer (`fast_heads`: each its own product key, values
+  (fast_dv / heads wide) and rate, folded into the kernel's batch), against the 2,048 x 16
+  candidate (1.744-1.746 and 1.552-1.556 with 1,024-byte spans), equal parameters:
+
+  | memories x units x values | values a layer | reset | carried |
+  |---|---|---|---|
+  | 1 x 2,048 x 16 | 32,768 | 1.744-1.746 | 1.552-1.556 |
+  | 2 x 1,024 x 16 | 32,768 | 1.745-1.748 | 1.544-1.546 |
+  | 4 x 1,024 x 8 (one seed) | 32,768 | 1.745 | 1.543 |
+  | 4 x 512 x 16 (one seed) | 32,768 | 1.758 | 1.554 |
+  | 1 x 4,096 x 16 (one seed) | 65,536 | 1.741 | 1.550 |
+  | 4 x 1,024 x 16 | 65,536 | 1.743-1.745 | 1.529-1.533 |
+  | 4 x 2,048 x 16 (one seed) | 131,072 | 1.743 | 1.526 |
+  | 8 x 1,024 x 16 (slow code 352, one seed) | 131,072 | 1.755 | 1.530 |
+
+  Given twice the values, four memories gain 0.023 carried where one memory with more addresses
+  gains 0.002: independent keys and rates are worth more than size, as Gated DeltaNet's heads
+  were. Half the values cost 0.013-0.024 (1,024 x 16: 1.565; 2,048 x 8: 1.576; 2 x 512 x 16:
+  1.567). Each memory needs 1,024 addresses (512 read worse) and its own key projections, which
+  is what eight memories pay for in slow code and reset. Four of 1,024 x 16 in int8 (lossless
+  here too, 1.5543 both ways) are 73.7 KB a layer, 0.56 of today's 131 KB; the step is 9.6%
+  slower eager than today's (benchmarks.md). More addresses in one memory (4,096 to 16,384) leave
+  enwik8 flat but hold a passage far longer: one repeated after 1k, 4k and 16k bytes of other text
+  is helped by 0.499, 0.221 and -0.058 bits at 2,048 units and 0.736, 0.500 and 0.176 at 16,384.
+  Retention is capacity-limited; enwik8's text rarely repeats past about 2k bytes.
+- The memories' keys through one shared projection of rank r (`pk_rank`), each memory then
+  scoring its two grid sides from those r numbers: rank 16 frees the slow code to 500 and reads
+  1.735-1.737 and 1.529-1.532 on three seeds against 1.743-1.745 and 1.529-1.533, 0.008 better
+  reset; rank 32 1.737/1.526, rank 8 1.743/1.545, rank 4 1.755/1.578 (one seed each): the
+  addresses need a 16-dimensional view of the input, and the parameters the full projections
+  held do more as slow code. With cheap keys, more memories saturate: at twice the values eight
+  of 1,024 x 8 match four of 1,024 x 16 (1.736/1.529); at four times, eight of 1,024 x 16 read
+  1.738/1.523 and sixteen of 1,024 x 8 1.745/1.527. Under four memories, not kept (one seed each):
+  memories in layers 1-3 (1.753/1.537), four active units a memory (1.745/1.534), the write gate
+  (1.744/1.527), the latch 64 wide (1.743/1.532; 32 wide 1.749/1.539), and the memory storing
+  what the slow compartment's last output did not predict (1.747/1.535).
 - Allotting state by layer is flat: layer 2 4,096 x 16 with layer 3 the latch alone, 2,048 x 24
   with 1,024 x 16, 4,096 x 12 with 1,024 x 16, and the mirror 1,024 x 16 with 2,048 x 24, at
   equal state and parameters, read 1.740-1.747 and 1.564-1.572 (one seed each), within the even
@@ -476,6 +514,7 @@ trained.
 | Lobe, dense squared, causal, last step | 203k | 0.9862-0.9884 |
 | Lobe, odd layers backward, mean of steps | 203k | 0.9844-0.9868 |
 | earlier Lobe, causal, last step | 281k | 0.963 |
+| Lobe, four product-keyed memories of 256 x 8 (equal state), causal | 203k | 0.9866-0.9883 |
 
 The Lobe is the text layer at d 64 (fast code 128, slow code 192, no rings, the fast compartment
 in every layer). The unnormalized slow code is most of the gain over the earlier layer: images
@@ -495,6 +534,11 @@ moves every episode; reaching it pays 1 and drops the agent on a random cell; 10
 | transformer | 101k | 180 | 4.99 |
 | earlier Lobe | 140k | 181 | 4.75 (5.43 with recall's readout at full scale) |
 
+The text layer's fast memory carries over at equal parameters and state: four product-keyed
+memories of 256 units x 8 values in place of one of 128 x 64 read 0.9866-0.9883 on MNIST (mean
+0.9874 against 0.9860, better on each seed) and 9.40-14.50 goals in the maze (mean 11.57 against
+10.08, better on two seeds of three); at twice the values, 0.9851-0.9885 and 10.06-10.52. Both
+domains prefer the equal state: the structure carries over, not the size.
 Three paired seeds give sparse and dense squared means of 181.60 and 180.71 in CartPole,
 and 10.08 and 9.63 in the maze. Dense squared is not adopted for agents. `tasks.Actor` captures
 the recurrent step in a CUDA graph, retaining input strides so TF32 reads match eager execution.

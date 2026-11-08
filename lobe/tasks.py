@@ -65,22 +65,23 @@ FLAGS = {
     "pk16x32": {"pk": (16, 32)},  # (with f512)
     "pk32x64": {"pk": (32, 64)},  # (with f2048)
     "pk64": {"pk": 64},  # (with f4096)
-    "fdv32": {"fast_dv": 32},  # the width of F's values, the latch's kept
-    "fdv64": {"fast_dv": 64},
+    "pk64x128": {"pk": (64, 128)},  # (with f8192)
+    "pk128": {"pk": 128},  # (with f16384)
     "int8": {"state_bits": 8},  # F carried in int8 (serving; train in fp32)
-    "fdv16": {"fast_dv": 16},
-    "fdv8": {"fast_dv": 8},
-    "adamw": {"adamw": True},  # a training option: AdamW on every parameter, not Muon
+    "adamw": {"opt": "adamw"},  # training options: AdamW on every parameter, not Muon
 }
 FLAGS |= {
-    f"n{n}": {"N": n} for n in (128, 160, 192, 224, 256, 320, 384, 416, 448, 464, 496, 500, 504, 508, 512, 576, 1024, 2048, 4096)
+    f"n{n}": {"N": n} for n in range(64, 4097, 4)
 }  # the slow code's width
 FLAGS |= {
-    f"f{n}": {"fast_N": n} for n in (128, 256, 512, 1024, 2048, 4096)
+    f"f{n}": {"fast_N": n} for n in (128, 256, 512, 1024, 2048, 4096, 8192, 16384)
 }  # the compartments' own code (two codes)
 FLAGS |= {f"dv{n}": {"dv": n} for n in (16, 32, 64)}  # the width of the stored values
-FLAGS |= {f"k{n}": {"k": n} for n in (8, 16)} | {f"fk{n}": {"fast_k": n} for n in (2, 4, 8)}
+FLAGS |= {f"k{n}": {"k": n} for n in (8, 16)} | {f"fk{n}": {"fast_k": n} for n in (2, 4, 8, 16, 32)}
 FLAGS |= {f"heads{n}": {"heads": n} for n in (1, 2)}  # gdn and transformer heads
+FLAGS |= {f"fh{n}": {"fast_heads": n} for n in (2, 4, 8, 16, 32)}  # independent fast memories a layer
+FLAGS |= {f"fdv{n}": {"fast_dv": n} for n in (8, 16, 24, 32, 48, 64, 96, 128, 256)}  # F's value width
+FLAGS |= {f"pkr{n}": {"pk_rank": n} for n in (2, 4, 8, 16, 32, 64)}  # product keys through a shared projection
 FLAGS |= {f"r{n}": {"rings": n} for n in (0, 4)} | {f"c{n}": {"conv": n} for n in (0, 2, 4, 8)}
 EVAL = (100, 250, 500, 1000, 1500, 2000)
 
@@ -160,14 +161,14 @@ class Muon(torch.optim.Optimizer):
             self.graph.replay()
 
 
-def optimizers(net, lr, muon=True):
-    """AdamW on everything, or Muon on the hidden matrices (2-D, both sides 16 or more, not the
-    byte embedding or head) and AdamW on the rest."""
-    mats = [p for n, p in net.named_parameters()
-            if muon and p.ndim == 2 and min(p.shape) >= 16 and not n.startswith(("embed", "head"))]
+def optimizers(net, lr, rule="muon", wd=0.05):
+    """AdamW on everything ("adamw"), or Muon on the hidden matrices (2-D, both sides 16 or more,
+    not the byte embedding or head) and AdamW on the rest."""
+    mats = [p for n, p in net.named_parameters() if rule != "adamw" and p.ndim == 2
+            and min(p.shape) >= 16 and not n.startswith(("embed", "head"))]  # fmt: skip
     rest = [p for p in net.parameters() if all(p is not q for q in mats)]
-    adam = torch.optim.AdamW(rest, lr, weight_decay=0.05, fused=rest[0].is_cuda)
-    return [adam] + ([Muon(mats, lr)] if mats else [])
+    adam = torch.optim.AdamW(rest, lr, weight_decay=wd, fused=rest[0].is_cuda)
+    return [adam] + ([Muon(mats, lr, weight_decay=wd)] if mats else [])
 
 
 # ------------------------------------------------------------------ text
@@ -198,18 +199,20 @@ def text(
     chunks=8,
     jump=0.0,
     window=256,
+    wd=0.05,
 ):
     """Each learner on the same draws; a carried one trains on `chunks` consecutive chunks of T a
     stream and is validated as 16 contiguous streams with its state kept. jump: the chance a stream
     moves to a random place at a chunk's start, its state kept, so a context switch is seen in
-    training. window: the validation windows and chunks, apart from the training span T."""
+    training. window: the validation windows and chunks, apart from the training span T. wd: weight
+    decay."""
     tr, va, V = corpus(data)
     for name in names:
         kind, kw, carry = variant(name)
-        muon = not kw.pop("adamw", False)
+        rule = kw.pop("opt", "muon")
         torch.manual_seed(seed)
         net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
-        opts = optimizers(net, lr, muon)
+        opts = optimizers(net, lr, rule, wd)
         g = torch.Generator(device=DEV).manual_seed(seed)
         t0, states, chunk, curve = time.time(), None, 0, []
         for s in range(steps):
@@ -255,7 +258,7 @@ def text(
         tag = (("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if seed == 0 else f"-seed{seed}")
                + ("" if chunks == 8 else f"-ch{chunks}") + ("" if not jump else f"-jump{jump:g}")
                + ("" if d == 128 else f"-d{d}") + ("" if batch == 64 else f"-b{batch}")
-               + ("" if T == 256 else f"-T{T}"))  # fmt: skip
+               + ("" if T == 256 else f"-T{T}") + ("" if wd == 0.05 else f"-wd{wd:g}"))  # fmt: skip
         torch.save(net.state_dict(), DATA / f"{data}-{name}{tag}.pt")
 
 
@@ -547,6 +550,7 @@ if __name__ == "__main__":
     p.add_argument("--jump", type=float, default=0.0, help="chance a stream jumps at a chunk")
     p.add_argument("--d", type=int, default=128, help="width")
     p.add_argument("--window", type=int, default=256, help="validation windows and chunks")
+    p.add_argument("--wd", type=float, default=0.05, help="weight decay")
     a = p.parse_args()
     AMP = a.amp
     if a.task == "text":
@@ -561,6 +565,7 @@ if __name__ == "__main__":
             jump=a.jump,
             d=a.d,
             window=a.window,
+            wd=a.wd,
         )
     elif a.task == "persist":
         persist(a.names, a.data, lr=a.lr, jump=a.jump)

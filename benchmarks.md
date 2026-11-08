@@ -18,6 +18,7 @@ with no concurrent training jobs:
 | text Lobe step, eager, carried, Muon, equal parameters and state: 256 x 128 fast memory | 11.20 ms | |
 | 1,024 x 32, product keys selected from the grid / from each side's top 8 | 11.87 / 12.37 ms | (1,024 x 128 from the grid: 11.75 against 11.35) |
 | 2,048 x 16, the same | 12.52 / 12.06 ms | the factored selection, kept |
+| text Lobe step as above: 256 x 128 / 2,048 x 16 / 4 memories x 1,024 x 16 (equal parameters) | 11.58 / 12.50 / 12.69 ms | |
 | decoding one byte a call, carried, eager: 256 x 128 fp32 / 2,048 x 16 fp32 / 2,048 x 16 int8 state | 3.49 / 3.90 / 4.25 ms at batch 16; 3.12 / 3.53 / 3.91 at 1 | state a stream 264 / 264 / 80 KiB; int8 converts the whole bank each call |
 | optimizer step, the text Lobe: Muon on 24 hidden matrices (3 shape batches), its step one CUDA graph | 0.61 ms (1.96 uncaptured; torch's per-matrix Muon about 18, inferred from the earlier trial's wall) | fused AdamW on the other 43: 0.125 ms; AdamW on all, foreach 0.55, fused 0.16 |
 | quaternion prefix product, 64 x 256 x 8, forward and backward | 0.36 ms (Triton scan, closed-form gradient) | 13.65 ms as torch doubling steps |

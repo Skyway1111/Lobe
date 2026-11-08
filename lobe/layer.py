@@ -34,9 +34,11 @@ class ProductKey(nn.Module):
     """Scores for m1 x m2 units from an m1- and an m2-wide projection, unit (i, j) scored a_i + b_j
     (product keys, Lample 2019): (m1 + m2) d weights in place of m1 m2 d."""
 
-    def __init__(self, d, m1, m2):
+    def __init__(self, d, m1, m2, heads=1, rank=0):
         super().__init__()
-        self.a, self.b, self.out_features = nn.Linear(d, m1), nn.Linear(d, m2), m1 * m2
+        self.shared = nn.Linear(d, rank, bias=False) if rank else nn.Identity()
+        self.a, self.b = nn.Linear(rank or d, heads * m1), nn.Linear(rank or d, heads * m2)
+        self.out_features, self.m2, self.heads = m1 * m2, m2, heads  # units a head
 
     def forward(self, x):
         return (self.a(x)[..., :, None] + self.b(x)[..., None, :]).flatten(-2)
@@ -44,12 +46,15 @@ class ProductKey(nn.Module):
     def code(self, x, k):
         """`code` over the m1 m2 scores without forming them: the top k sums lie among the k x k
         sums of each side's top k (a unit outside its side's top k is beaten by k others)."""
-        a, b = full(self.a(x)).topk(k), full(self.b(x)).topk(k)
+        x = self.shared(x)
+        a = full(self.a(x)).unflatten(-1, (self.heads, -1)).topk(k)
+        b = full(self.b(x)).unflatten(-1, (self.heads, -1)).topk(k)
         s = (a.values[..., :, None] + b.values[..., None, :]).flatten(-2)
         top = s.topk(k)
         i, j = a.indices.gather(-1, top.indices // k), b.indices.gather(-1, top.indices % k)
         v = F.relu(top.values)
-        return i * self.out_features // self.a.out_features + j, v / (v.norm(dim=-1, keepdim=True) + 1e-6)
+        i, v = i * self.m2 + j, v / (v.norm(dim=-1, keepdim=True) + 1e-6)
+        return (i, v) if self.heads > 1 else (i[..., 0, :], v[..., 0, :])
 
 
 @torch.no_grad()
@@ -77,12 +82,15 @@ class Lobe(nn.Module):
     F k) k^T with rho in (0, 2), 1 at the start. pk: the fast code's units addressed as an m x m
     grid (pk m) or m1 x m2 (pk (m1, m2)), `ProductKey`. fast_dv: the width of the values F stores,
     from their own map, the latch keeping dv. state_bits 8: F carried between calls in int8, a
-    16-bit scale a unit's row (`int8`); each write in fp32."""
+    16-bit scale a unit's row (`int8`); each write in fp32. fast_heads: independent fast memories,
+    each its own product key, values (fast_dv / heads wide) and rate. pk_rank: the product keys
+    read x through a shared projection of that rank."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
                  conv=4, raw=False, latch=False, hash=True, exact=False, bits=32, forget=None,
-                 bregs=0, square=False, write=0, pk=0, fast_dv=None, state_bits=32):  # fmt: skip
+                 bregs=0, square=False, write=0, pk=0, fast_dv=None, state_bits=32, fast_heads=1,
+                 pk_rank=0):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
@@ -100,12 +108,14 @@ class Lobe(nn.Module):
         self.ln = nn.LayerNorm(d)
         self.cw, dv = conv, dv or d
         self.conv = nn.Conv1d(d, d, conv, groups=d) if conv > 1 else None  # fed the last cw-1 first
+        self.fast_heads = fast_heads if hash else 1
         self.W_e = nn.Linear(d, self.N)
         self.slow = nn.Linear(self.N, d, bias=False)
         pk = (pk, pk) if isinstance(pk, int) else pk
         if pk[0]:
             assert pk[0] * pk[1] == fast_N, "pk addresses an m1 x m2 grid of the fast units"
-        self.W_f = (ProductKey(d, *pk) if pk[0] else nn.Linear(d, fast_N)) if fast_N and hash else None
+        self.W_f = ((ProductKey(d, *pk, fast_heads, pk_rank) if pk[0] else nn.Linear(d, fast_N))
+                    if fast_N and hash else None)  # fmt: skip
         self.fast_dv, self.state_bits = (fast_dv if hash else None), state_bits
         fdv = fast_dv or dv
         if latch:  # s_t = (1 - g_t) s_{t-1} + g_t u_t of the first compartment's values, a gate
@@ -117,7 +127,8 @@ class Lobe(nn.Module):
                 self.W_g.bias.copy_(torch.logit(gate.clamp(1e-4, 1 - 1e-4)))
         self.W_q = nn.Linear(d, fast_N or self.N) if hash and "recall" in self.modes else None
         self.W_u = nn.ModuleDict({m: nn.Linear(d, dv, bias=False) for m in self.modes})
-        self.W_b = nn.ModuleDict({m: nn.Linear(d, 1) for m in self.modes} if hash else {})
+        self.W_b = nn.ModuleDict({m: nn.Linear(d, self.fast_heads) for m in self.modes} if hash else {})
+
         if self.fast_dv:  # F's own values; W_u then feeds the latch alone
             self.W_uf = nn.ModuleDict({m: nn.Linear(d, fdv, bias=False) for m in self.modes})
         self.W_m = nn.ModuleDict(
@@ -157,6 +168,10 @@ class Lobe(nn.Module):
         if not self.hash:  # the latch alone
             return u.new_zeros(()), u, None if st is None else ()
         (fi, fv), (B, T) = f, f[0].shape[:2]
+        H = self.fast_heads
+        if H > 1:  # each head its own memory: heads folded into the batch
+            fi, fv = (t.transpose(1, 2).reshape(B * H, T, -1) for t in (fi, fv))
+            f, B = (fi, fv), B * H
         if mode == "recall":
             (ki, kv), (ri, rv) = f, q
         else:
@@ -167,10 +182,14 @@ class Lobe(nn.Module):
             )
             ki, kv = torch.cat([pi, fi[:, :-1]], 1), torch.cat([pv, fv[:, :-1]], 1)
             ri, rv = f
-        beta = full(self.beta_max * torch.sigmoid(self.W_b[mode](x)))
+        z = full(self.W_b[mode](x))
         uw = full(self.W_uf[mode](x) if self.fast_dv else u)
         if self.write:
             uw = uw * (2 * torch.sigmoid(full(self.W_w[mode](x))))
+        if H > 1:
+            z = z.transpose(1, 2).reshape(B, T, 1)
+            uw = uw.view(B // H, T, H, -1).transpose(1, 2).reshape(B, T, -1)
+        beta = self.beta_max * torch.sigmoid(z)
         F0 = st[0] if st else None
         if isinstance(F0, tuple):  # int8 a unit's row and its scale
             F0 = F0[0].float() * F0[1].float()
@@ -208,6 +227,8 @@ class Lobe(nn.Module):
         if self.state_bits == 8 and st is not None:
             Fm = int8(Fm)
         new = None if st is None else (Fm, n0, (fi[:, -1:], fv[:, -1:]))
+        if H > 1:
+            R = R.view(B // H, H, T, -1).transpose(1, 2).reshape(B // H, T, -1)
         return R, u, new
 
     def forward(self, h, state=None):
