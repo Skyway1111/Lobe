@@ -31,15 +31,25 @@ def code(a: torch.Tensor, k: int, norm: bool = True, bits: int = 32):
 
 
 class ProductKey(nn.Module):
-    """Scores for m x m units from two m-wide projections, unit (i, j) scored a_i + b_j (product
-    keys, Lample 2019): 2 m d weights in place of m^2 d."""
+    """Scores for m1 x m2 units from an m1- and an m2-wide projection, unit (i, j) scored a_i + b_j
+    (product keys, Lample 2019): (m1 + m2) d weights in place of m1 m2 d."""
 
-    def __init__(self, d, m):
+    def __init__(self, d, m1, m2):
         super().__init__()
-        self.a, self.b, self.out_features = nn.Linear(d, m), nn.Linear(d, m), m * m
+        self.a, self.b, self.out_features = nn.Linear(d, m1), nn.Linear(d, m2), m1 * m2
 
     def forward(self, x):
         return (self.a(x)[..., :, None] + self.b(x)[..., None, :]).flatten(-2)
+
+    def code(self, x, k):
+        """`code` over the m1 m2 scores without forming them: the top k sums lie among the k x k
+        sums of each side's top k (a unit outside its side's top k is beaten by k others)."""
+        a, b = full(self.a(x)).topk(k), full(self.b(x)).topk(k)
+        s = (a.values[..., :, None] + b.values[..., None, :]).flatten(-2)
+        top = s.topk(k)
+        i, j = a.indices.gather(-1, top.indices // k), b.indices.gather(-1, top.indices % k)
+        v = F.relu(top.values)
+        return i * self.out_features // self.a.out_features + j, v / (v.norm(dim=-1, keepdim=True) + 1e-6)
 
 
 def dense(idx, v, N):
@@ -56,13 +66,14 @@ class Lobe(nn.Module):
     2I. bits: the codes' selection resolution. forget: use counts, forgotten at that rate, divide
     the write vector. bregs: Boolean registers. square: square the slow code's activations.
     write: the write rate apart from the erase rate, a ratio a value channel, F += beta (rho * u -
-    F k) k^T with rho in (0, 2), 1 at the start. pk: the fast code's units
-    addressed as a pk x pk grid (`ProductKey`)."""
+    F k) k^T with rho in (0, 2), 1 at the start. pk: the fast code's units addressed as an m x m
+    grid (pk m) or m1 x m2 (pk (m1, m2)), `ProductKey`. fast_dv: the width of the values F stores,
+    from their own map, the latch keeping dv."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
                  conv=4, raw=False, latch=False, hash=True, exact=False, bits=32, forget=None,
-                 bregs=0, square=False, write=0, pk=0):  # fmt: skip
+                 bregs=0, square=False, write=0, pk=0, fast_dv=None):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
@@ -82,9 +93,12 @@ class Lobe(nn.Module):
         self.conv = nn.Conv1d(d, d, conv, groups=d) if conv > 1 else None  # fed the last cw-1 first
         self.W_e = nn.Linear(d, self.N)
         self.slow = nn.Linear(self.N, d, bias=False)
-        if pk:
-            assert pk * pk == fast_N, "pk addresses a pk x pk grid of fast units"
-        self.W_f = (ProductKey(d, pk) if pk else nn.Linear(d, fast_N)) if fast_N and hash else None
+        pk = (pk, pk) if isinstance(pk, int) else pk
+        if pk[0]:
+            assert pk[0] * pk[1] == fast_N, "pk addresses an m1 x m2 grid of the fast units"
+        self.W_f = (ProductKey(d, *pk) if pk[0] else nn.Linear(d, fast_N)) if fast_N and hash else None
+        self.fast_dv = fast_dv if hash else None
+        fdv = fast_dv or dv
         if latch:  # s_t = (1 - g_t) s_{t-1} + g_t u_t of the first compartment's values, a gate
             # per value, read through its own map; a scalar read gate on it and on the fast read
             self.W_g, self.W_o = nn.Linear(d, dv), nn.Linear(d, 2 if hash else 1)
@@ -95,12 +109,14 @@ class Lobe(nn.Module):
         self.W_q = nn.Linear(d, fast_N or self.N) if hash and "recall" in self.modes else None
         self.W_u = nn.ModuleDict({m: nn.Linear(d, dv, bias=False) for m in self.modes})
         self.W_b = nn.ModuleDict({m: nn.Linear(d, 1) for m in self.modes} if hash else {})
+        if self.fast_dv:  # F's own values; W_u then feeds the latch alone
+            self.W_uf = nn.ModuleDict({m: nn.Linear(d, fdv, bias=False) for m in self.modes})
         self.W_m = nn.ModuleDict(
-            {m: nn.Linear(dv, d, bias=False) for m in self.modes} if hash else {}
+            {m: nn.Linear(fdv, d, bias=False) for m in self.modes} if hash else {}
         )
         self.write = write if hash else 0
         if self.write:  # zero: rho = 2 sigmoid(0) = 1, the coupled rule, at the start
-            self.W_w = nn.ModuleDict({m: nn.Linear(d, dv) for m in self.modes})
+            self.W_w = nn.ModuleDict({m: nn.Linear(d, fdv) for m in self.modes})
             for lin in self.W_w.values():
                 nn.init.zeros_(lin.weight), nn.init.zeros_(lin.bias)
         self.exact = exact  # quaternion rings snap to the binary icosahedral group
@@ -143,7 +159,9 @@ class Lobe(nn.Module):
             ki, kv = torch.cat([pi, fi[:, :-1]], 1), torch.cat([pv, fv[:, :-1]], 1)
             ri, rv = f
         beta = full(self.beta_max * torch.sigmoid(self.W_b[mode](x)))
-        uw = full(u) * (2 * torch.sigmoid(full(self.W_w[mode](x)))) if self.write else full(u)
+        uw = full(self.W_uf[mode](x) if self.fast_dv else u)
+        if self.write:
+            uw = uw * (2 * torch.sigmoid(full(self.W_w[mode](x))))
         F0 = st[0] if st else None
         n0 = st[1] if st else None
         kh = None
@@ -153,7 +171,7 @@ class Lobe(nn.Module):
             kh = kw / (kv * kw).sum(-1, keepdim=True).clamp_min(1e-12)
         if (not self.usage or self.forget) and fv.is_cuda and fv.dtype == torch.float32:
             if F0 is None:
-                F0 = fv.new_zeros(B, N, u.shape[-1])
+                F0 = fv.new_zeros(B, N, uw.shape[-1])
             R, Fm = sparse_delta(ki, kv, ri, rv, uw, beta, F0, shift=mode == "predict", kh=kh)
         else:
             key, read = dense(ki, kv, N), dense(ri, rv, N)
@@ -201,7 +219,8 @@ class Lobe(nn.Module):
         out = self.slow(c.square() if self.square else c)
         f = q = Nf = None
         if nm and self.hash:
-            f = ci if self.W_f is None else code(self.W_f(x), self.fast_k, bits=self.bits)
+            f = (ci if self.W_f is None else self.W_f.code(x, self.fast_k)
+                 if isinstance(self.W_f, ProductKey) else code(self.W_f(x), self.fast_k, bits=self.bits))
             Nf = self.N if self.W_f is None else self.W_f.out_features
             q = None if self.W_q is None else code(self.W_q(x), self.fast_k)
         news, latch = [], None

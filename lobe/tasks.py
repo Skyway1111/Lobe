@@ -62,10 +62,17 @@ FLAGS = {
     "wgate": {"write": True},  # the fast compartment's write rate apart from its erase rate
     "pk16": {"pk": 16},  # the fast code addressed by product keys (with f256)
     "pk32": {"pk": 32},  # (with f1024)
+    "pk16x32": {"pk": (16, 32)},  # (with f512)
+    "pk32x64": {"pk": (32, 64)},  # (with f2048)
+    "pk64": {"pk": 64},  # (with f4096)
+    "fdv32": {"fast_dv": 32},  # the width of F's values, the latch's kept
+    "fdv64": {"fast_dv": 64},
+    "fdv16": {"fast_dv": 16},
+    "fdv8": {"fast_dv": 8},
     "adamw": {"adamw": True},  # a training option: AdamW on every parameter, not Muon
 }
 FLAGS |= {
-    f"n{n}": {"N": n} for n in (128, 160, 192, 224, 256, 320, 384, 416, 448, 464, 496, 504, 512, 576, 1024, 2048, 4096)
+    f"n{n}": {"N": n} for n in (128, 160, 192, 224, 256, 320, 384, 416, 448, 464, 496, 500, 504, 508, 512, 576, 1024, 2048, 4096)
 }  # the slow code's width
 FLAGS |= {
     f"f{n}": {"fast_N": n} for n in (128, 256, 512, 1024, 2048, 4096)

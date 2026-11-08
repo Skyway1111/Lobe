@@ -50,6 +50,10 @@ convolution:
   last read, including when use counts change the write vector. The backward walks back from
   F_T, undoing each write. Recall (key f_t, read a query
   code) is the same kernel. In text the compartment sits in the upper half of the stack only.
+  Its code can be product-keyed (`pk`): unit (i, j) of an m1 x m2 grid scored a_i + b_j, the
+  top k found among each side's top k without forming the grid; with F's values from their own
+  narrower map (`fast_dv`, the latch keeping d), 2,048 units 16 values wide hold today's state
+  at equal parameters and read 0.027 better carried (section 5).
 - **Latch.** What training built for itself out of the fast compartment (below), given its own
   gate a value dimension, its own output map and a read gate, as the fast read has; a parallel
   linear scan (`kernels.lscan`). Its time constants start log-uniform over 1 to 256 steps.
@@ -117,7 +121,9 @@ One seed reaches 1.00 on modulo 5, but only 0.997 parity, 0.989 S3 and 0.988 mod
 Reproduce the text candidate with
 `python -m lobe.tasks text lobe-predict+f256+fk8+r0+raw+uniform+latch+h2+b16+n448+square+kall+adamw+carry --data enwik8 --lr 0.012 --seed 0`.
 Seeds 0 to 4 form the paired comparison. Omit `+square+kall` for its baseline. Raw trial results
-and checkpoints are in `data/research-nov7/`.
+and checkpoints are in `data/research-nov7/`. The current text candidate, Muon and the
+product-keyed fast memory (section 5):
+`python -m lobe.tasks text lobe-predict+f2048+pk32x64+fdv16+fk8+r0+raw+uniform+latch+h2+b16+n512+square+kall+carry --data enwik8 --lr 0.012`.
 
 **What training builds.** The earlier layer (one normalized code, usage-divided keys, the fast
 compartment in every layer, 1.768 carried) was taken apart on enwik8's validation. Its fast code
@@ -327,9 +333,35 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   and 1.52) and it writes more weakly (erase rate 0.32 against 0.36). Its units are nearly free,
   so equal parameters buy 1,024 (32 x 32, slow code 496): 1.749-1.750 and 1.569-1.570, carried
   0.023 better and reset 0.005. Why: the overlap halves (0.67 and 0.74), and with half the
-  interference the memory writes harder (erase rate 0.52 and 0.38) with twice the useful change
-  a |u - F k|. The step is 3.5% slower (benchmarks.md); the carried state is 3.9 times larger,
-  263k values, Transformer-XL's at cache 256.
+  interference the memory writes harder (erase rate 0.52 and 0.38, updates a |u - F k| twice the
+  size; whether each is more useful is unmeasured). The carried state is 3.9 times larger.
+- The same state, more addresses and narrower values (with Astra): F's values from their own map
+  (`fast_dv`), the latch keeping 128, slow code paid by what the narrower maps free.
+
+  | units x values | reset | carried | overlap, layers 2 / 3 |
+  |---|---|---|---|
+  | 256 x 128 | 1.751-1.758 | 1.589-1.594 | 1.29 / 1.52 |
+  | 512 x 64 (one seed) | 1.755 | 1.585 | 0.80 / 1.26 |
+  | 1,024 x 32 | 1.748-1.750 | 1.570-1.571 | 0.57 / 0.76 |
+  | 2,048 x 16 | 1.742-1.747 | 1.563-1.567 | |
+  | 4,096 x 8 (one seed) | 1.743 | 1.582 | |
+
+  Carried follows the keys' overlap, not the value width: 2,048 x 16 reads 0.027 better carried
+  and 0.010 reset at today's state, and 1,024 x 32 with the slow code held at 448 (8% fewer
+  parameters) still 0.013 carried, so addresses are the cause. Values narrow freely because a
+  fixed projection P commutes with the write, P (F + beta (v - F k) k^T) = P F + beta (P v - P F k)
+  k^T: a narrow memory is a closed recurrence, and training picks its directions. Read through
+  its best 32 output directions without retraining, the 1,024 x 128 memory loses 0.010 (64: 0.0002,
+  16: 0.056); trained 32 wide, nothing. At 8 values carried falls back. Four active units of 256
+  or 1,024 read worse (1.595, 1.581). The write gate adds 0.005 at 32 values, nothing at 16. The
+  step is 6-8% slower eager (benchmarks.md), launches rather than arithmetic: equal parameters are
+  equal multiply-adds here.
+- Precision: the delta rule stepped with each written unit's row rounded after every write reads
+  as fp32 to four places in int8 with a per-row scale, fp16 and bf16, on 8,192-byte streams of
+  the 1,024 x 128 and 2,048 x 16 memories (the path is live: int4 costs 0.006, zeroing the writes
+  0.283). In int8 with a 16-bit scale, 2,048 x 16 holds 37 KB a layer against today's 131 KB in
+  fp32. Hypothesis: each write measures its error from the rounded F, so it corrects the last
+  rounding; the check is the read's error against fp32 staying flat along a stream.
 - The write rate apart from the erase rate, F += beta (rho * u - F k) k^T with rho in (0, 2) a
   value channel (`wgate`, slow code 416): carried 0.005 better on each seed (1.583-1.589), reset
   unchanged. One ratio a step does nothing (1.753 and 1.590): it saturates near its bound (mean
@@ -627,15 +659,16 @@ stays in the section each item names.
 
 **Next, in order.**
 
-1. The fast code's size against its state: 1,024 product-keyed units read 0.023 better carried
-   at 3.9 times the carried state (section 5). The tests are 512 units (16 x 32) and 1,024 with
-   F's values narrower than the latch's, at today's state.
-2. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
+1. Refine the product-keyed memory: its addresses and value width allotted by layer (layer 3's
+   overlap fell least at 512 units and the gain with it); the overlap split into unrelated
+   contexts and those whose values agree; whether a write helps the next matching read.
+2. F kept in int8 with a per-row scale in the decoding path (section 5's precision probe).
+3. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
    share (section 5); consolidation's null (section 6).
-3. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3
+4. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3
    (a nonzero) S3, with a = 1 a count mod p; the test for counts mod 7 (section 10).
-4. Growth when a code fills (section 10's last item).
-5. Stage 5's scaling points, every model on the adopted optimizer, with variance-controlled
+5. Growth when a code fills (section 10's last item).
+6. Stage 5's scaling points, every model on the adopted optimizer, with variance-controlled
    sampling of weight-gradient terms at d 512 and up (an outside review measured the share kept
    at fixed variance falling from 86% at initialization to 55-65% trained; not yet replicated).
 
