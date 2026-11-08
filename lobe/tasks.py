@@ -516,7 +516,7 @@ class Actor:
         self.net = net
         self.graph = None
         self.reset()
-        if not example.is_cuda or any(layer.quats or layer.bregs or layer.aregs for layer in net.layers):
+        if not example.is_cuda or any(layer.quats or layer.bregs for layer in net.layers):
             return  # these paths copy CPU tables and cannot be captured
         self.input = torch.empty_strided(
             example.shape, example.stride(), device=example.device, dtype=example.dtype

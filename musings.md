@@ -68,6 +68,13 @@ So the next levers are the degenerate statistics visible now.
     contexts share.
 17. The lead is a head start. Against RWKV-7 it is 0.36-0.53 bits early in training at every size
     and narrows through it, fastest at the largest size (log 29).
+18. The increment learner misidentifies, it does not drift: its errors sit in the first three bits,
+    and given those right a later bit is right 99-100% of the time (log 33).
+19. Neither a write's nor a read's own statistics say whether it will harm: rate, error, overlap and
+    surprise rank harmful writes at AUC 0.49-0.53, corroboration and size harmful reads at
+    0.51-0.55. Both help on average and harm half the time (logs 35, 37).
+20. Fixed-width parts of the layer take half or twice the relative update at d 512 that they took at
+    d 128, and the loss does not notice (log 30).
 
 ## A training step
 
@@ -108,7 +115,8 @@ What the round points to next:
 - The collision noise (surprise 12): pairs sharing one or two addresses hold 40% of a write's
   overlap mass at chance compatibility. The read gated across the four memories, whose random
   collisions are independent where their true similarity is shared, takes 0.003 of it (log 28).
-  A gate within a memory, by how many of a read's addresses agree, is the next form.
+  A gate within a memory by its addresses' corroboration would take none (log 35): low
+  corroboration marks a neutral read, not a harmful one.
 - Retention is a serving budget (log 27): splitting the units at serving time multiplies how long
   a passage holds, untrained, at a small cost to ordinary text past 16 times the rows.
 - Compute by token (log 20): a learned router beats narrowing the slow code two to one, but the
@@ -362,3 +370,51 @@ deterministic (log 22), so a seed repeats to the bit and a paired difference is 
    costs 0.054-0.059. Prior: the Lobe's parts are worth most where data per parameter is scarce,
    so section 7's bar (time to a quality) is met at these sizes, and the asymptote is the open
    question. The next measurement is the 12.9M pair trained four times longer.
+
+Entries 30-37 work through a second outside review's six proposals, each probed on the trained model
+before it was built, against the candidate (1.718/1.524, seed 0; at d 512 1.553/1.373).
+
+30. Muon's rate by part (proposal 1). Muon's update has spectral norm 0.2 sqrt(max(m, n)) times the
+   rate, so halving the rate at four times the width keeps the growing matrices' relative output
+   change (1.00-1.05 of d 128's at step 100) and mis-scales the fixed-width ones: product-key maps
+   0.53, the fast output map 0.64, the shared key projection 1.17. The spectral condition anchored at
+   d 128 restores them (0.84-0.97) and reads 1.554/1.373; the inverse 1.555/1.374. The AdamW-trained
+   rates and read gates move 1.3-2.5 times as much at d 512; halving theirs and the head's: 1.552/1.372.
+   Null: the loss is flat in each part's rate within a factor of two, and the shrinking lead is not a
+   parametrization mismatch. Prior: the scaling question is training horizon, the 4x-longer pair.
+31. Affine registers composed as pairs (proposal 2, stage 1): (a2, b2) o (a1, b1) = (a2 a1, a2 b1 +
+   b2) in the scan, the straight-through backward a gather, lam_{t-1}(j) += lam_t(a j + b) and
+   dL/dpi(a, b) = lam_t(a s + b). Outputs identical and gradients equal to 1e-15 in float64; 5.7
+   times faster forward and backward at the tests' shape, 21 times forward at length 1,024, a
+   structure run 30 s against 67; with no table to copy, an agent's registers now run in the
+   captured step. Kept.
+32. The controller choosing a and b apart (stage 2): each its own softmax over p, the outer product
+   weighting the soft map (2p logits for p^2). Equal on every row, 3 seeds (parity, mod 5 and S3
+   exact on the three primes' bank, mod 7 exact on 16 registers over F_7 and found by the bank on
+   one seed of three either way) at 178-181k parameters against 236-251k. Kept as the only form.
+33. One program inferred from the demonstrations (proposal 3), its diagnostic first: the
+   demonstrations determine 84% of increment queries, the learner gets 0.58 of those at 8 bits; its
+   errors sit in bits 0-2 (0.76-0.83 right) and a bit given the earlier ones is right 0.99-1.00 from
+   the twelfth on. 37-47% of its outputs are no consistent rule's. The gap is identification at the
+   start, as search said; a proposer over this task's rule family is the benchmark-specific primitive
+   the design rules exclude. Not built.
+34. Dynamics from moments (proposal 4): Hsu-Kakade-Zhang observable operators, one symbol of past
+   and future. A 4-state source is recovered at its true rank (2.2353 bits against 2.2349) and lost
+   off it (rank 2 2.33, rank 6 2.52). On enwik8, 4.46-5.43 bits a byte at ranks 8-256, worse than its
+   bigram's 3.85 and worse with rank, 5-22% of steps needing a reset from a non-positive prediction;
+   its state worsens the Lobe's held-out logits under a fitted linear correction. Refuted by the
+   review's own test: text's useful rank outgrows what the moments condition.
+35. A gate within a memory by corroboration (proposal 5, the queue's item 5), probed with each
+   memory's read zeroed at one token in 16: reads in the top tenth of c carry 0.031 bits, the bottom
+   half 0.001-0.005, but low-c reads harm only half the time (chance), and c ranks harmful reads at
+   AUC 0.51-0.54, no better than size or `agree`, adding no held-out R^2. Null before building.
+36. A suffix trained alone (proposal 6): the k 2 suffix step is 5.8 ms against 7.7. At equal wall
+   time every schedule loses: alternating from the start diverges at k 1-2 (2.58-3.24), k 3
+   alternating 1.764/1.568, alternating from step 1,250 1.724/1.529, frozen from 1,250
+   1.745/1.547. The prefix is not settled by mid-training; the held-prefix runs grow the suffix's
+   weights (layer 3's W_e norm 49.7 against 34.9 at equal updates). Refuted.
+37. The review's open checks. Write utility at write time (issue 3): 5,120 writes a layer, AUC
+   0.49-0.53 by any feature, 0.53 by a fitted score, which would save 0.005 bits a write of an
+   oracle's 0.043; so "half the writes harm" names noise, not a removable policy. Text decoding
+   through `tasks.Actor`'s captured step: 0.27 ms a byte at batch 16 against 4.2 eager, logits
+   identical. Kept (no code beyond the existing capture).

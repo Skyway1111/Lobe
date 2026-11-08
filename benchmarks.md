@@ -29,14 +29,16 @@ two memory layers). The compiled forward matches eager to 4e-5 with or without c
 | What | Time | Notes |
 |---|---|---|
 | sparse delta rule, forward and backward, 1,024 steps, N 1,024, 16 values, k 8 (`sparse_delta`), GPU time | 16 / 64 / 256 sequences 0.28 / 0.40 / 2.08 ms | with atomic adds in any order 0.23 / 0.34 / 1.83; the post kernel at 1 / 2 / 4 warps 0.11 / 0.16 / 0.25 ms at 64 |
-| decoding one byte a call, carried, the candidate: fp32 / int8 F | 3.67 / 3.62 ms at batch 16; 3.35 / 3.29 at 1 | before, 3.91 / 4.26 and 3.61 / 3.90; state 520.8 / 152.8 KiB a stream; byte by byte 1.6081 bits either way |
-| the same, 256 bytes a call | 3.86 / 3.78 ms at batch 16 | before, 4.01 / 4.33 |
+| decoding one byte a call, carried, the candidate: fp32 / int8 F, the step replayed as one CUDA graph (`tasks.Actor`) | 0.266 / 0.274 ms at batch 16; 0.205 / 0.219 at 1 | eager 4.21 / 4.18 and 3.89 / 3.82 (this harness, a synchronize a call), 15-19 times longer; logits identical over 300 bytes; the graph reserves 18-44 MiB more; state 520.8 / 152.8 KiB a stream |
+| the same, eager, 256 bytes a call | 3.86 / 3.78 ms at batch 16 | |
 | top k 28 of 448 over 64 x 256 rows (`top`, any N) | 0.122 ms; 16-bit 0.076 ms | `torch.topk` 0.456 ms |
 | linear scan `lscan`, 64 x 256 x 128, forward and backward | 0.49 ms | |
 | optimizer step, the text Lobe: Muon on 24 hidden matrices (3 shape batches), its step one CUDA graph | 0.61 ms (1.96 uncaptured) | fused AdamW on the other 43: 0.125 ms; AdamW on all, foreach 0.55, fused 0.16 |
 | the candidate's step as kernel time, eager: forward / backward | 2.06 / 4.44 ms | the 30 hidden matrices' weight-gradient GEMMs 0.96 ms (24.7 GFLOP) |
 | the slow compartment run on the 75% / 50% of tokens a router keeps (not kept, design.md section 6), graphed steps | d 128: 7.99 ms against 7.47; d 512 (16 x 1,024, 11.8M): 48.4 against 51.0; d 1,024 (46M): 158 / 140 against 169 | 5-17% of the step where the compartment is 72% of a layer's multiply-adds |
 | quaternion prefix product, 64 x 256 x 8, forward and backward | 0.36 ms (Triton scan, closed-form gradient) | 13.65 ms as torch doubling steps |
+| affine registers over F_p (`Affine`): 128 x 64, 16 over F_7, forward and backward | 2.58 ms | as p x p matrix products 14.79; 8 over F_3 / F_5 3.24 / 2.33 against 4.62 / 5.32; forward at 16 x 1,024, 16 over F_7, 1.14 against 23.54 |
+| `structure` mod7, `lobe2-norings+aff7` / `+aff357`, one worker, one softmax over the p^2 maps | 30 / 43 s | as matrix products 67 / 77 s |
 | `structure` recall256, `lobe2-text`, one worker | 1.6 min | 1.00 / 0.90 / 0.53 at 256 / 512 / 1,024 pairs |
 | `structure` rename, `lobe2` x 2 seeds, 2 workers | 0.9 min | |
 
@@ -138,10 +140,12 @@ Forgotten use counts, warmed GPU calls, including their final state and scratch 
 Scratch is O(B N_f + B T k), not O(B T N_f). Maximum count error against the dense scan is
 8e-6 in these cases.
 
-One actor step, 256 environments, d 64, two layers, median of ten interleaved rounds of 100:
+The same capture serves text: the candidate decodes a byte in 0.27 ms a call at batch 16, against
+4.2 eager (above), bit for bit. One actor step, 256 environments, d 64, two layers, median of ten interleaved rounds of 100:
 eager 2.36 ms, `tasks.Actor` CUDA graph 0.188 ms, 12.5 times faster. The graph adds 36.8 MiB
 of allocated tensors and 88 MiB of reserved device memory to 16.55 MiB of recurrent state for
 the batch. This is an execution-cache tradeoff, not smaller model state. Input strides are
 preserved for exact TF32 parity, and the captured step matches eager stepping exactly with F
 updated in place. Episodes start eagerly, and graph kernels read updated weights. Quaternion and
-Boolean-register configurations retain eager stepping because they copy CPU tables.
+Boolean-register configurations retain eager stepping because they copy CPU tables; affine
+registers are captured (their maps are integer pairs, no table).

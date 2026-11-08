@@ -94,7 +94,8 @@ class Lobe(nn.Module):
     int8 rows in place, a written row requantized once a chunk. fast_heads: independent fast memories,
     each its own product key, values (fast_dv / heads wide) and rate. pk_rank: the product keys
     read x through a shared projection of that rank. aregs {p: n}: n affine registers over F_p,
-    each step one of the p^2 maps s -> a s + b mod p (straight-through), exact at any length."""
+    each step one of the p^2 maps s -> a s + b mod p, a and b each its own softmax's argmax
+    (straight-through, `Affine`), exact at any length."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
@@ -116,7 +117,7 @@ class Lobe(nn.Module):
             self.W_bs = nn.Linear(d, 4 * bregs)
             self.W_br = nn.Linear(bregs, d, bias=False)
         self.aregs = dict(aregs or {})
-        self.W_as = nn.ModuleDict({str(p): nn.Linear(d, n * p * p) for p, n in self.aregs.items()})
+        self.W_as = nn.ModuleDict({str(p): nn.Linear(d, n * 2 * p) for p, n in self.aregs.items()})
         self.W_ar = nn.ModuleDict({str(p): nn.Linear(n * p, d, bias=False) for p, n in self.aregs.items()})
         self.ln = nn.LayerNorm(d)
         self.cw, dv = conv, dv or d
@@ -364,15 +365,12 @@ class Lobe(nn.Module):
             b_last = sreg[:, -1]
             out = out + self.W_br(2 * sreg - 1)
         a_last = {}
-        for p, n in self.aregs.items():  # x_t = M_t x_{t-1}, M_t the one-hot state's map s -> a s + b
-            pi = torch.softmax(full(self.W_as[str(p)](x)).view(B, T, n, p * p), -1)
-            ops = _affine(p).to(pi)
-            soft = torch.einsum("btno,oij->btnij", pi, ops)
-            M = ops[pi.argmax(-1)] + (soft - soft.detach())  # exactly the chosen map, the soft's gradient
+        for p, n in self.aregs.items():  # s_t = a_t s_{t-1} + b_t mod p, (a_t, b_t) by the step's argmax
+            pa, pb = torch.softmax(full(self.W_as[str(p)](x)).view(B, T, n, 2, p), -1).unbind(-2)
+            pi = (pa[..., :, None] * pb[..., None, :]).flatten(-2)  # a and b chosen apart
             a0 = state[nm][4].get(p) if state and len(state[nm]) > 4 else None
-            xs = mscan(M, F.one_hot(torch.zeros(B, n, dtype=torch.long, device=x.device), p).to(M)
-                       if a0 is None else a0)  # fmt: skip
-            a_last[p] = xs[:, -1]
+            xs = Affine.apply(pi, x.new_zeros(B, n, dtype=torch.long) if a0 is None else a0, p)
+            a_last[p] = xs[:, -1].argmax(-1)
             out = out + self.W_ar[str(p)](xs.flatten(2))
         tail_state = (xin[:, xin.shape[1] - lag :], phi_last, q_last, b_last, a_last)
         if state is None:
@@ -436,19 +434,45 @@ _ROT = _ROT.view(16, 9)
 _BOOL = torch.tensor([[1.0, 0.0], [-1.0, 1.0], [0.0, 0.0], [0.0, 1.0]])  # keep, flip, clear, set
 
 
-def _affine(p):
-    """The p^2 maps s -> a s + b mod p as one-hot matrices (p^2, p, p): M[i, j] = [i = a j + b]."""
-    a, b, j = torch.meshgrid(torch.arange(p), torch.arange(p), torch.arange(p), indexing="ij")
-    return F.one_hot((a * j + b) % p, p).permute(0, 1, 3, 2).reshape(p * p, p, p).float()
+class Affine(torch.autograd.Function):
+    """Affine registers over F_p from the operation softmax pi (B, T, n, p^2), operation o the map
+    s -> a s + b, (a, b) = divmod(o, p), and states s0 (B, n): the one-hot states (B, T, n, p).
+    Forward, each step's argmax composed as pairs, (a2, b2) o (a1, b1) = (a2 a1, a2 b1 + b2), by
+    doubling. Backward, straight-through (the soft map's gradient): lam_t, the gradient at x_t, goes
+    back through the chosen map as a gather, lam_{t-1}(j) += lam_t(a_t j + b_t), and dL/dpi_t(a, b) =
+    lam_t(a s_{t-1} + b); no p x p matrix is formed."""
 
+    @staticmethod
+    def forward(ctx, pi, s0, p):
+        o = pi.argmax(-1)
+        a, b = o // p, o % p
+        A, Bc, T, k = a, b, a.shape[1], 1
+        while k < T:  # the prefix of maps, each later one after the earlier
+            A, Bc = (torch.cat([A[:, :k], A[:, k:] * A[:, :-k] % p], 1),
+                     torch.cat([Bc[:, :k], (A[:, k:] * Bc[:, :-k] + Bc[:, k:]) % p], 1))  # fmt: skip
+            k *= 2
+        s = (A * s0[:, None] + Bc) % p
+        ctx.save_for_backward(a, b, s, s0)
+        ctx.p = p
+        return F.one_hot(s, p).to(pi.dtype)
 
-def mscan(M, x0):
-    """x_t = M_t x_{t-1} for M (B, T, n, p, p) and x0 (B, n, p), by doubling: (B, T, n, p)."""
-    T, k = M.shape[1], 1
-    while k < T:
-        M = torch.cat([M[:, :k], M[:, k:] @ M[:, :-k]], 1)
-        k *= 2
-    return (M @ x0[:, None, :, :, None])[..., 0]
+    @staticmethod
+    def backward(ctx, g):
+        a, b, s, s0 = ctx.saved_tensors
+        p, T, k = ctx.p, g.shape[1], 1
+        j = torch.arange(p, device=g.device)
+        al = torch.cat([a[:, 1:], torch.ones_like(a[:, :1])], 1)  # step t's index to step t+k's, k = 1
+        be = torch.cat([b[:, 1:], torch.zeros_like(b[:, :1])], 1)
+        lam = g
+        while k < T:  # suffix doubling: lam_t = g_t + lam_{t+1} at f_{t+1}
+            idx = (al[:, :-k, :, None] * j + be[:, :-k, :, None]) % p
+            lam = torch.cat([lam[:, :-k] + lam[:, k:].gather(-1, idx), lam[:, -k:]], 1)
+            al, be = (torch.cat([al[:, k:] * al[:, :-k] % p, al[:, -k:]], 1),
+                      torch.cat([(al[:, k:] * be[:, :-k] + be[:, k:]) % p, be[:, -k:]], 1))  # fmt: skip
+            k *= 2
+        o = torch.arange(p * p, device=g.device)
+        last = torch.cat([s0[:, None], s[:, :-1]], 1)[..., None]  # s_{t-1}
+        return lam.gather(-1, (o // p * last + o % p) % p), None, None
 
 
 def _icosians():

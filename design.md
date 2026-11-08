@@ -75,8 +75,8 @@ convolution:
   end, so float drift (6e-5 after a million steps) never accumulates past a chunk. Boolean
   registers (`bregs`) are the same idea for maps that forget: each step one of keep, flip, clear
   and set, an exact affine scan. Affine registers over F_p (`aregs`) take that to counts modulo
-  any prime: a one-hot state, each step one of the p^2 maps s -> a s + b, exact at any length
-  (section 8). Phase rings (one angle a ring, a cumulative sum) remain an option; they
+  any prime: a one-hot state, each step one of the p^2 maps s -> a s + b (a and b chosen apart),
+  composed as integer pairs, exact at any length (section 8). Phase rings (one angle a ring, a cumulative sum) remain an option; they
   drift, and whole-step rounding stops them learning. Rings cost text 0.07-0.1 bits, so text runs
   without them.
 - **Carried state.** F, the last code, the latch, the convolution's last three inputs and the
@@ -391,6 +391,14 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   memory's gain over the same model reset is set within two chunks and flat to the end of the
   62.5k-byte streams (2,048 x 16: 0.167 in chunk 1, 0.195 in chunks 2-8, 0.168-0.194 after;
   256 x 128: 0.154, 0.175, 0.152-0.168): a window of the last 1-2k bytes, nothing older adding.
+  Which half is not known when writing (the candidate, 32 windows, 5,120 writes a layer each
+  removed alone, its utility the bits saved over the rest of its window): the rate, the error
+  |u - F k|, the key's overlap with the last 256 reads, the surprise of the byte written and the
+  key's largest value rank the harmful writes at AUC 0.49-0.53, a linear score of all of them at
+  0.53 (held-out R^2 0.013-0.016), and dropping the quarter it calls most harmful would save 0.005
+  bits a write of an oracle's 0.043 in layer 2 and 0.001 of 0.018 in layer 3. Writes help on
+  average (0.003 and 0.006 bits) and individually as often harm: no rule that sees only the write
+  could remove the harmful half.
 - Gradient spans longer than the 256-byte chunk, at equal bytes a step and the same wall time
   (`--T 1024 --batch 16 --chunks 2`): carried 1.552-1.556 on three seeds against 1.563-1.567,
   0.011 better (512 x 32: 1.557; 2,048 x 8 with no state carried between steps: 1.556), reset
@@ -509,7 +517,16 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   fewest addresses that hold a share p of its energy (the adaptive selection of hierarchical sparse
   attention, Lufkin 2026). On the trained candidate the code's energy is near-flat over its 8
   (0.158 to 0.105 by rank), so p 0.8 keeps 6.9 and changes nothing (1.5241 against 1.5243) and p
-  0.6 keeps 5 and costs 0.001: the collisions sit on strong addresses as much as weak ones.
+  0.6 keeps 5 and costs 0.001: the collisions sit on strong addresses as much as weak ones. Nor a
+  gate within a memory by how far a read's addresses corroborate one another, c = (|sum_i y_i|^2 -
+  sum_i |y_i|^2) / sum_i |y_i|^2 over its eight contributions y_i (0 for one address, 7 for eight
+  alike; an outside review's), probed first: on 16 validation windows with each memory's read zeroed
+  at one token in 16, the top tenth of reads by c carry 0.031 bits each against 0.001-0.005 for the
+  bottom half, but the low-c reads are not harmful (harmful share 0.50-0.51, chance), c ranks the
+  harmful reads no better than the read's size or `agree`'s gate (AUC 0.51-0.54 against
+  0.51-0.55) and adds nothing to them (held-out R^2 of a read's utility 0.008 with or without it
+  in layer 2, 0.003-0.004 in layer 3), and zeroing the lowest fifth by c would cost 0.0002-0.0003
+  bits. c marks the useful reads, which the gates already scale, not the harmful ones.
 - The write rate apart from the erase rate, F += beta (rho * u - F k) k^T with rho in (0, 2) a
   value channel (`wgate`, slow code 416): carried 0.005 better on each seed (1.583-1.589), reset
   unchanged. One ratio a step does nothing (1.753 and 1.590): it saturates near its bound (mean
@@ -569,7 +586,18 @@ shrinks through training, faster the larger the model (12.9M: 0.531 at step 100,
 (one seed each): its memory is worth a little less (every read zeroed: 0.117/0.248 against
 0.137/0.293 at 0.9M), four times its addresses gain 0.008 carried (1.551/1.365), four times its
 values at equal parameters lose (1.578/1.392), as wider values did at 0.9M, and keys through rank
-64 lose (1.572/1.378). So the Lobe reaches a quality sooner, which is section 7's bar, and
+64 lose (1.572/1.378). Nor do its rates by part (an outside review's first proposal). Muon scales
+each update to AdamW's RMS, 0.2 sqrt(max(m, n)), so with the rate halved at four times the width
+the matrices whose sides both grow change their outputs as at d 128 (1.00-1.05 times as much at
+step 100), and the fixed-width ones do not: the product-key maps after the shared rank-16
+projection 0.53 times, the fast output map 0.64, the shared projection 1.17. Each update rescaled
+by the spectral condition (||dW|| proportional to sqrt(out/in), anchored at d 128) restores them
+(0.84-0.97) and reads 1.554/1.373, the opposite rescaling 1.555/1.374, against 1.553/1.373, the
+curves within 0.004 at every evaluation: the loss is flat in these rates within a factor of two
+either way, as in the global rate (3e-3: 1.555/1.375). The AdamW-trained write rates and read
+gates do change their outputs 1.3-2.5 times as much at d 512; halving their rate and the head's
+reads 1.552/1.372. Newton-Schulz's output spreads alike at both widths (largest singular value
+1.28-1.53 times the median). So the Lobe reaches a quality sooner, which is section 7's bar, and
 whether its lead survives more steps per parameter is open: the check is the 12.9M pair trained
 four times longer. Sparse Delta Memory, run here as an exact dense solve over its N = (d/4)^2
 slots, reads like Gated DeltaNet, whose mixer it is, at 0.1M. At 0.9M that solve costs 383 ms a
@@ -720,6 +748,27 @@ for 0.011 bits is dearer than depth (19% for 0.004-0.008, section 5) or more ste
   kernel time), so a cheap step costs what a full one does and the audits only add; a teacher
   that predicted parameter gradients outright would carry the memory's adjoint, a state as large
   as the memory.
+- *A suffix trained alone.* On some steps only layers k-3 and the head train: the prefix runs
+  forward without autograd and its weights and optimizer state hold (an outside review's selective
+  block updating; each kind of step one CUDA graph, both writing the same gradients). At k 2 the
+  suffix step is 5.8 ms against 7.7, the lower layers' backward. At equal wall time no schedule
+  pays, against 1.718/1.524: alternating from the start diverges at k 1 and 2 (2.58-3.24 bits,
+  eager as graphed), alternating only the top layer (k 3) reads 1.764/1.568, alternating from step
+  1,250 1.724/1.529, and the prefix frozen from 1,250 1.745/1.547: the prefix is not settled by
+  mid-training. Held prefixes make the suffix's weights grow (layer 3's W_e norm 49.7 against 34.9
+  by step 375 at equal updates; its consecutive updates' cosine 0.86 against 0.76). Hypothesis: on
+  a frozen input Muon's fixed-size steps add coherently; the check is the alternation with the
+  suffix's rate halved on its own steps.
+- *Dynamics from moments.* A recurrent state identified by linear algebra, no temporal backprop
+  (Hsu, Kakade and Zhang's observable operators from one symbol of past and future, an outside
+  review's): on a 4-state hidden Markov source it recovers the model at the true rank from a
+  million symbols (2.2353 bits against the source's 2.2349) and fails off it (rank 2: 2.33, worse
+  than the unigram's 2.32; rank 6: 2.52, inverting poorly observed directions). On enwik8's 90M
+  bytes it reads 4.46-5.43 bits a byte at ranks 8 to 256, worse than its own bigram's 3.85 and
+  worse as the rank grows, with 5-22% of steps predicting a non-positive probability and reset;
+  its state, given to a linear correction of the trained Lobe's logits, worsens held-out windows
+  (1.58-1.97 against 1.52). Text's predictive rank outgrows what the moments condition. Bases
+  longer than one symbol are untried.
 - *Consolidation.* Every stream's F starts from a shared F_0, learned by backprop and moved each
   step toward the batch's mean final F (Reptile with the delta rule as its inner loop: the fast
   compartments' short-term memory consolidated, forward-only). With F_0's 65k parameters added,
@@ -832,6 +881,15 @@ is uniform), so both run the registers as analog mixers, and the soft-trained mo
 executed hard (0.375 to 0.070 at 32 bits) where the hard-trained one gains when executed soft. The
 limit on increment is identifying the program from two demonstrations (search answers 0.88), not
 the register's temporal credit, so the training method is not the lever; the code was not kept.
+Where the learner fails (`lobe2`, seed 0, 2,048 queries a split): the demonstrations determine the
+whole answer on 84% of increment queries, and there it is right on 0.58 at 8 bits and 0.46 at 32.
+Its errors sit in the first three bits (0.76-0.83 right, later bits 0.94-0.95), and a bit is right
+given the earlier ones on 0.99-1.00 from the twelfth on: execution does not drift, the rule is
+misidentified at the start, and the fall from 8 to 32 bits is the tail's 1% a bit. 37-47% of its
+whole outputs are no rule's that fits both demonstrations. One program inferred from the
+demonstrations and executed (an outside review's proposal, with a learned proposer over a bounded
+library) would remove those, but its candidates would be this task's family of rules, the
+benchmark-specific primitive the design rules exclude; not built.
 
 **Recall** (the text layer with forgotten counts, both layers with a fast compartment; one seed,
 3,000 steps at 3e-3; without the counts, N_f 256 reads 0.97-0.98 / 0.90-0.91 / 0.55-0.56, and
@@ -880,22 +938,29 @@ do not learn (parity 0.58-0.67 at 64). So counting domains run on 2I rings alone
 without rings, which cost it 0.07-0.1 bits.
 
 Counts modulo a prime 2I lacks, by affine registers over F_p (`aregs`, section 1). Each step
-chooses one of the p^2 maps s -> a s + b by an exact straight-through argmax (the chosen map's 0/1
-matrix forward, the softmax's gradient back), and a register's state is a prefix product of those
-matrices: exact at any length, as 2I is. Trained at 64 as above, 3 seeds, `lobe2-norings`:
+chooses one of the p^2 maps s -> a s + b, a and b each by an exact straight-through argmax of its
+own softmax over p (2p logits, the softmaxes' outer product the soft map's weights). Maps compose as
+pairs, (a2, b2) o (a1, b1) = (a2 a1, a2 b1 + b2), so the scan carries two integers a register, and
+the backward is a gather: the gradient at a state goes back through the chosen map as lam_{t-1}(j)
++= lam_t(a j + b), and an operation's is lam_t(a s_{t-1} + b) (`Affine`, from an outside review):
+exact at any length, as 2I is. Trained at 64 as above, 3 seeds, `lobe2-norings`:
 
 | model | parity 1,024 | mod 5, 1,024 | S3, 1,024 | mod 7, 64 | 256 | 1,024 |
 |---|---|---|---|---|---|---|
 | 16 quaternion rings in 2I (`lobe2-icos`) | 1.00 | 0.93-1.00 | 1.00 | 0.33-0.37 | 0.18-0.21 | 0.16 |
-| 16 registers over F_7 (`+aff7`) | 1.00 | 0.20-0.23 | 0.34-0.35 | 1.00 | 1.00 | 1.00 |
-| 8 each over F_3, F_5 and F_7 (`+aff357`) | 1.00 | 1.00 | 1.00 | 0.22-1.00 | 0.16-1.00 | 0.15-1.00 |
+| 16 registers over F_7 (`+aff7`) | 1.00 | 0.21-0.33 | 0.34-0.35 | 1.00 | 1.00 | 1.00 |
+| 8 each over F_3, F_5 and F_7 (`+aff357`) | 1.00 | 1.00 | 1.00 | 0.19-1.00 | 0.16-1.00 | 0.15-1.00 |
 
 2I has no element of order 7. F_7's affine group AGL(1, 7) has none of order 5, and its quotient by
 the translations is abelian, so S3 does not embed in it; AGL(1, 3) is S3. Each failure is a group
 that cannot hold the count. Three primes' registers hold parity, mod 5 and S3 on every seed but mod
 7 on one of three. Hypothesis: the controller must route the count to the 8 registers over F_7
-among 24; the check is the failed seeds' F_7 states against the count. The registers run 2.8
-times 2I's time (278 s against 98 for mod 7), from p^2 maps a step and p x p products in the scan.
+among 24; the check is the failed seeds' F_7 states against the count. One softmax over the p^2
+maps, each map's p x p 0/1 matrix multiplied in the scan, read the same on every row (`+aff7` mod 5
+0.20-0.23; `+aff357` mod 7 on one seed of three) at 236-251k parameters against 178-181k, and as
+pairs its forward and backward are identical to 1e-15 in float64: 5.7 times faster forward and
+backward at the tests' shape, 21 times forward at length 1,024. A mod 7 run takes 48 s against
+2I's 37 (three workers; as matrix products 2.8 times 2I's time).
 
 Relatives. Linear attention is the fast compartment's dense corner: one compartment, dense
 keys, every token written without correction, the state dropped at the window's edge (Schlag
@@ -930,9 +995,7 @@ stays in the section each item names.
    slow path's, dense against sparse (section 5).
 4. Sparse Delta Memory on the sparse kernel, decay on the written slots added to `sparse_delta`:
    its dense solve costs 383 ms a step at 0.9M and cannot run at 12.9M (section 5).
-5. A gate within a memory by how many of a read's addresses agree, the collision noise's next
-   form after `agree` (section 5, musings.md).
-6. Routing a count to the registers that can hold it: registers over three primes find mod 7 on
+5. Routing a count to the registers that can hold it: registers over three primes find mod 7 on
    one seed of three (section 8).
 
 **Stages.**
@@ -982,7 +1045,8 @@ Research questions not yet in section 9's queue.
 - Recall at scale: capacity follows N_f (section 8); 100k tokens of distinct facts need N_f in the
   tens of thousands, which the sparse kernel affords: a step touches k rows, F updated in place.
 - Rules from examples: increment from two demonstrations at 0.35-0.43 of 32-bit queries, half of
-  what they determine; neither registers trained by exact inference (section 8) nor a protected
+  what they determine, its errors a rule misidentified in the first bits rather than execution
+  drifting (section 8); neither registers trained by exact inference (section 8) nor a protected
   write (null on text, where the harm sits hundreds of bytes back, section 5) move it; a
   value-to-address consistency for two hops is untried.
 - Persistent memory forgets only by overwrite and by the counts' 1% a step: whether that holds a
