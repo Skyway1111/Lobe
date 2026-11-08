@@ -79,6 +79,8 @@ So the next levers are the degenerate statistics visible now.
 21. The layer was a parallel block: its slow code never saw what its own memory retrieved, and the
     top memory reached the logits through a linear head. Run in sequence, the gain grows with size
     and with steps, the first change that does (log 42).
+22. An exact helper fed in starves the slow weights. Trained with a match model's prediction as
+    input, the network reads 0.045 worse without it while its memory is worth the same (log 48).
 
 ## A training step
 
@@ -486,3 +488,12 @@ before it was built, against the candidate (1.718/1.524, seed 0; at d 512 1.553/
    `structure`, on 5 seeds of 6, the gain in the query's tail. On text a mixture of two softmaxes
    beats its mean state but not the slow code it costs. Prior: exact likelihoods over small
    discrete states pay where the output is a function of a latent the stream drifts on.
+48. Symbolic parts, after Taelin's λ-calculus model, whose knowledge is top-level definitions
+   (bit-string pattern matches and literals: a compressed context trie). Measured as the exact
+   predictors such a program holds, mixed after the trained Lobe, at 0.9M then 12.9M with 4x
+   steps: a stack 0.0003 then 0.0001, the corpus n-gram 0.142 then 0.031, the match model 0.019
+   then 0.009, two thirds from repeats past the memory's window. As an input the match model gains
+   what the mixture does carried and costs 0.031 reset (design.md section 5). Prior: a symbolic
+   part pays where the state cannot hold the information (a repeat past the window), not where
+   weights can (n-grams) or recent bytes decide (nesting); an exact helper is mixed after the
+   network, never fed to it.

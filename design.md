@@ -442,7 +442,9 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   both ways) are 73.7 KB a layer, 0.56 of today's 131 KB. More addresses in one memory (4,096 to
   16,384) leave enwik8 flat but hold a passage far longer: one repeated after 1k, 4k and 16k bytes
   of other text is helped by 0.499, 0.221 and -0.058 bits at 2,048 units and 0.736, 0.500 and 0.176
-  at 16,384. Retention is capacity-limited; enwik8's text rarely repeats past about 2k bytes.
+  at 16,384. Retention is capacity-limited, though text past it repeats: a fifth of bytes continue
+  an exact repeat of 6 or more bytes from 1k-16k back, worth 0.006 to an exact predictor at 12.9M
+  (below).
   Addresses can be added at serving time without training (`grown`). Every unit splits in two by
   a fixed random plane on the shared rank-16 key projection and its children inherit its row, so
   the next read is unchanged (1e-6). The candidate holds a passage 1k/4k/16k/64k bytes on by
@@ -454,6 +456,24 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   budget, not a moment. On enwik8 carried, 16 times reads 1.5278 against 1.5316 and 64 times
   1.5341, better in a stream's first quarter and worse late: a context's neighbours fall on other
   sides of the planes, so what similar contexts shared is split among children.
+- Exact predictors beside the trained sequential candidate (16 carried streams), each mixed in by
+  its own confidence, p = (1 - w) p_Lobe + w q, w fit on half the streams and scored on the other
+  half; at 0.9M and 2,500 steps, then 12.9M and 10,000. A stack over brackets and tags decides
+  only a closer's type, for which the Lobe pays 0.007 and 0.003 bits a closer (0.00015 and 0.00007
+  a byte; a stack is right on 0.999): enwik8's nesting is shallow and set by recent bytes, and
+  what a closer costs is when it comes. A corpus n-gram over the 90M training bytes (orders 1-24,
+  alone 1.915) saves 0.142 and 0.031, most where it is confident: knowledge the weights absorb
+  with size and steps, held in a 90M-byte table. PAQ's match model (the byte after the most recent
+  earlier occurrence of the longest of 6-64 bytes just read, within 64k; a prediction at 44% of
+  bytes, right on 69%) saves 0.019 and 0.009, two thirds from repeats 1k-16k bytes back and 0.002
+  and 0.001 from those within 256: retention past the memory's window, not its key. Read as an
+  input (the predicted byte's embedding times a learned vector a match length, 1.4k parameters)
+  it gains 0.020 carried at 0.9M but costs 0.031 reset and 0.047 in a stream's first 256 bytes,
+  also with its history restarting as validation's streams do. Removed at evaluation, that model
+  reads 0.045 worse than one trained without it while its memory is worth the same (reads zeroed:
+  0.298 against 0.294; 0.169 with the input present): the input starved the slow weights of the
+  repeats it made easy, not the memory. Mixed after a network trained as before it costs nothing
+  reset; it is a lookup over the context, so it is not built (section 10).
 - The memories' keys through one shared projection of rank r (`pk_rank`), each memory then
   scoring its two grid sides from those r numbers: rank 16 frees the slow code to 500 and reads
   1.735-1.737 and 1.529-1.532 on three seeds against 1.743-1.745 and 1.529-1.533, 0.008 better
@@ -1326,8 +1346,11 @@ trained code builds, 0.024 bits, and with a latch adds nothing); a snake scan fo
 addresses as an error-correcting code with bounded overlap, which removes the graded sharing and
 keeps the collisions (section 5); the Boolean registers on their marginal (section 8); teachers
 for lower layers' credit, which is the upper layers' Jacobian (section 6); the slow compartment
-routed to a share of tokens, which saves little time for its loss (section 6); the trials of
-section 1's list.
+routed to a share of tokens, which saves little time for its loss (section 6); a stack for
+nesting, whose closers' type costs the Lobe 0.0001-0.0002 bits a byte, and exact predictors
+mixed after the network, lookups whose worth shrinks with size (a corpus n-gram 0.031 and a match
+model 0.009 at 12.9M; the match model as an input starves the slow weights; section 5); the
+trials of section 1's list.
 
 ## Sources
 Green et al. 2017, Nature 546:101. Lyu, Abbott and Maimon 2022, Nature 601:92. Lu et al. 2022,
