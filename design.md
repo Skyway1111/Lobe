@@ -448,6 +448,30 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   equal state and parameters, read 1.740-1.747 and 1.564-1.572 (one seed each), within the even
   split's seeds; layer 2's associations already outlive its chunk, so more of its state has
   little to fix.
+- What the codes collide on (the candidate's seed 0, eight 1,024-byte validation windows; an
+  outside review's proposals probed on it, musings.md's log 13-20). A write's squared overlap with
+  the window's past reads is 1.85 and 2.88 a write in layers 2 and 3, two thirds of it with reads
+  whose next byte differs from the one written. By the addresses a pair shares, the compatible
+  fraction climbs from 0.06 at one (chance 0.04) through 0.31 at four to 0.85 at eight, and pairs
+  sharing one or two addresses hold 40% of the mass: the concentrated overlap is the graded
+  similarity the memory uses, and the sparse collisions are its noise. By lag, 86% of the
+  incompatible mass sits past 64 bytes and 53% past 256. Three proposals fail on these. A write
+  vector sparing a sketch of recent queries (v with v . k = 1, the queries' covariance on the
+  key's eight addresses regularized): a sketch of 4 or 16 reads would hold 0.9% or 3.6% of the
+  harm, and for the harmful pairs, which share one address, the protection is diagonal, which is
+  the forgotten counts' write vector, null at every horizon (`forget` 0.99: 1.722/1.532; 0.995:
+  1.723/1.534; 0.998: 1.725/1.535); the off-diagonal terms would spare only the multi-address
+  pairs, the compatible ones. Addresses as a Reed-Solomon code over F_127 (eight bands of 127,
+  the encoder choosing (a, b), band j holding a + j b, so distinct codes share at most one address;
+  fixed weights 1/sqrt(8), each side's argmax straight-through from its softmax; the slow code 476
+  for equal parameters): 1.751/1.575 on all four memories and 1.727/1.536 on one (slow code 488).
+  Its trained codes share one address (29% of the overlap mass, 5% compatible) or all eight (71%,
+  43% compatible): the bound removed the graded range and kept the collisions, its identities lump
+  contexts whose next bytes agree less than half the time, and its memories are worth 0.148
+  against 0.174 (every read zeroed, 32 windows). The chain of writes through shared addresses is
+  143 and 197 deep over 1,024 steps (the field code's 145 and 149), longer than the kernel's 64
+  chunks of 16: scheduling writes by their dependencies cannot shorten the critical path below
+  chunking's, and chunks of 32 are slower (benchmarks.md).
 - The write rate apart from the erase rate, F += beta (rho * u - F k) k^T with rho in (0, 2) a
   value channel (`wgate`, slow code 416): carried 0.005 better on each seed (1.583-1.589), reset
   unchanged. One ratio a step does nothing (1.753 and 1.590): it saturates near its bound (mean
@@ -574,7 +598,23 @@ matches its read of the whole prefix (7e-7 in fp32).
 Training time is bytes to the quality, times multiply-adds a byte, times wall per multiply-add.
 
 **Multiply-adds a byte.** Sections 1 and 2: constant in context, where attention grows with it;
-the bit front end divides the deep stack's share by the chunk length.
+the bit front end divides the deep stack's share by the chunk length. Computation by token, tried
+and not kept: the slow compartment (72% of a layer's linear multiply-adds a token) run only on
+the tokens a learned router keeps, a fixed share of a batch's (Mixture-of-Depths' routing, the
+kept outputs scaled by the router's sigmoid; the convolution, latch and memory active at every
+token), costs 0.003/0.004 with a tenth skipped, 0.011/0.010 with a quarter and 0.028/0.027 with
+half (one seed, reset/carried against 1.723/1.531), where the slow code narrowed by the same
+compute costs 0.026/0.023 (376 wide) and 0.054/0.048 (252): a trained policy beats width two to
+one. It skips spaces, markup and newlines (78-100% of them) and keeps letters (94-96%): the
+compartment completes words and is idle at their starts, where the byte is unpredictable anyway
+(2.6 bits against 1.3). The untrained candidate tolerates none of it: zeroing the compartment at a
+tenth of tokens chosen by the smallest slow output costs 0.02, by a first-order oracle |dL/ds . s|
+0.38, as at random. The time saved is small, since the compartment's share of a step is far below
+its share of multiply-adds: 7.99 ms a step against 7.47 at d 128 (the gather costs more than it
+saves), 48.4 against 51.0 at d 512 (16 x 1,024, 11.8M parameters, 1.569/1.388 against 1.558/1.378
+at 6e-3) and 158 / 140 against 169 at d 1,024 (46M) for a quarter / half. Five percent of the step
+for 0.011 bits is dearer than depth (19% for 0.004-0.008, section 5) or more steps (5% buy about
+0.004 on the curve), so the slow compartment runs at every token.
 
 **Bytes to the quality.** Three mechanisms.
 
@@ -601,7 +641,20 @@ the bit front end divides the deep stack's share by the chunk length.
   still gains 0.12. Why: a lower layer's true credit runs mostly through the layers above it.
   On the trained text Lobe, the cosine between the top stream's error and the true error at
   layers 0-2's outputs averages 0.16, 0.25 and 0.44 a byte (Muon; 0.19, 0.28, 0.45 AdamW), so
-  the broadcast points mostly elsewhere, worst at the bottom.
+  the broadcast points mostly elsewhere, worst at the bottom. A teacher that learns the missing
+  transformation does not exist at small size: fitted by least squares on 49k tokens of the
+  candidate to the true credit from the top error and the local stream (linear, 16k parameters a
+  layer; gated by the stream, 49k; a 256-wide MLP, 98k; or given every stream above), it reaches
+  a per-token cosine of 0.18, 0.28 and 0.44 at layers 0-2 against the identity's 0.15, 0.24 and
+  0.41 on a held-out batch, residual energy 0.95, 0.86 and 0.62, and the parameter gradient it
+  yields has cosine 0.20, 0.40 and 0.66 with the true one (0.15, 0.23, 0.55 through Muon): the
+  transformation is the upper layers' per-token Jacobian, which no map of activations recovers.
+  Cheap steps on a teacher's credit with randomized exact corrections (G_hat = C + z/p (G - C),
+  unbiased, its variance (1 - p)/p ||G - C||^2) cannot pay either way: with the credit supplied at
+  the stream each layer's own backward remains (the backward is 4.44 of 6.50 ms of a step's
+  kernel time), so a cheap step costs what a full one does and the audits only add; a teacher
+  that predicted parameter gradients outright would carry the memory's adjoint, a state as large
+  as the memory.
 - *Consolidation.* Every stream's F starts from a shared F_0, learned by backprop and moved each
   step toward the batch's mean final F (Reptile with the delta rule as its inner loop: the fast
   compartments' short-term memory consolidated, forward-only). With F_0's 65k parameters added,
@@ -615,7 +668,16 @@ the bit front end divides the deep stack's share by the chunk length.
 as one CUDA graph is 7.55 ms against the conv transformer's 9.54 at its 64 x 256 (benchmarks.md),
 21% shorter, and reads 1.723 reset against 1.747: the Lobe leads in quality and in time a step.
 Eager, the Lobe's step is bound by launching its smaller kernels (12.29 ms against 11.04); its
-GPU work is 7.40 ms against 9.12. Sparse slow reads may reduce backward work at larger N.
+GPU work is 7.40 ms against 9.12. Sparse slow reads may reduce backward work at larger N. The
+hidden matrices' weight-gradient GEMMs are 0.96 ms of the step (24.7 GFLOP). Of their gradients
+sum_i delta_i x_i^T, the exact token-mean term n mean(delta) mean(x)^T holds 22% of the energy
+trained (66% at initialization; cosine 0.3-0.9 with the gradient by matrix, highest at W_u):
+keeping it exact and sampling the centered residual by importance (p_i proportional to ||delta_i -
+mean|| ||x_i - mean||) needs 54% of the tokens for a variance of 1% of ||G||^2 against 53% without
+centering (uniform sampling 98%; at initialization 34% and 40%), and Muon's update from the
+sampled gradient has cosine 0.72-0.87 with the exact one (3 draws). The mean is not the lever,
+importance sampling is, and the share it can keep rises with training rather than falls, so its
+ceiling here is the GEMMs' 13% of the step; it stays for the scaling points (section 9).
 
 The hypothesis, stated so it can lose: the layer on the bit front end keeps its data efficiency
 on bytes and, with the kernel, reaches every target of section 7 in less wall time than the
@@ -681,7 +743,18 @@ value gets a huge share of the write, the whitening recursive least squares need
 against); the latch without its own map and the fast read without a gate, increment 0.42-0.51 /
 0.28-0.43; signed keys two hops
 0.54-0.56; Boolean registers (16) held-out rules 0.63-0.70 / 0.38-0.42 with increment at 32 bits
-0.23-0.28.
+0.23-0.28. The registers trained on their state's exact marginal (the operations' softmax without
+the straight-through argmax: for one F_2 register the soft recurrence is the forward algorithm, so
+backprop through it is the posterior's gradient, latent-state inference in place of
+straight-through temporal credit) read increment 0.45-0.53 / 0.35-0.39 / 0.30-0.35 at 8 / 16 / 32
+bits and held-out rules 0.59-0.68 / 0.40-0.44 against straight-through's 0.46-0.55 / 0.36-0.48 /
+0.29-0.45 and 0.62-0.68 / 0.40-0.45 in the same run (3 seeds; without registers 0.44-0.55 /
+0.33-0.51 / 0.28-0.44 and 0.58-0.63 / 0.34-0.41). Neither controller resolves into operations: the
+operation softmax peaks at 0.64-0.84 and the register's marginal sits 0.24-0.31 from binary (0.25
+is uniform), so both run the registers as analog mixers, and the soft-trained model collapses when
+executed hard (0.375 to 0.070 at 32 bits) where the hard-trained one gains when executed soft. The
+limit on increment is identifying the program from two demonstrations (search answers 0.88), not
+the register's temporal credit, so the training method is not the lever; the code was not kept.
 
 **Recall** (the text layer with forgotten counts, both layers with a fast compartment; one seed,
 3,000 steps at 3e-3; without the counts, N_f 256 reads 0.97-0.98 / 0.90-0.91 / 0.55-0.56, and
@@ -765,11 +838,13 @@ stays in the section each item names.
 3. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
    share (section 5); consolidation's null (section 6).
 4. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3
-   (a nonzero) S3, with a = 1 a count mod p; the test for counts mod 7 (section 10).
+   (a nonzero) S3, with a = 1 a count mod p; the test for counts mod 7 (section 10). Their
+   training is not the limit on increment (section 8): what is missing is the program's inference
+   from two demonstrations, which a more expressive transition does not supply by itself.
 5. Growth when a code fills (section 10's last item).
-6. Stage 5's scaling points, every model on its own best recipe, with variance-controlled
-   sampling of weight-gradient terms at d 512 and up (an outside review measured the share kept
-   at fixed variance falling from 86% at initialization to 55-65% trained; not yet replicated).
+6. Stage 5's scaling points, every model on its own best recipe, with importance sampling of
+   weight-gradient terms at d 512 and up (at d 128 it could keep 54% of tokens at 1% variance,
+   34% at initialization; the exact mean term is not the lever, section 6).
 
 **Stages.**
 
@@ -818,8 +893,9 @@ Research questions not yet in section 9's queue.
 - Recall at scale: capacity follows N_f (section 8); 100k tokens of distinct facts need N_f in the
   tens of thousands, which the sparse kernel affords: a step touches k rows, F updated in place.
 - Rules from examples: increment from two demonstrations at 0.35-0.43 of 32-bit queries, half of
-  what they determine; a protected write (a few recent keys held fixed by a small projection) and
-  a value-to-address consistency for two hops are untried.
+  what they determine; neither registers trained by exact inference (section 8) nor a protected
+  write (null on text, where the harm sits hundreds of bytes back, section 5) move it; a
+  value-to-address consistency for two hops is untried.
 - Persistent memory forgets only by overwrite and by the counts' 1% a step: whether that holds a
   long stream's knowledge, or a decay gate is needed (Gated DeltaNet's mechanism, judged against
   it).
@@ -833,8 +909,12 @@ state and no longer a parallel sum; ring phases inside the code, which give one 
 different addresses at different positions and break induction; the code split into
 compartments of 32 with 4 active each, which cuts the fast memory's capacity eightfold; a
 homeostatic threshold that holds each fast unit near k/N of steps (it forbids the latch the
-trained code builds, 0.024 bits, and with a latch adds nothing); a snake scan for images; the
-trials of section 1's list.
+trained code builds, 0.024 bits, and with a latch adds nothing); a snake scan for images;
+addresses as an error-correcting code with bounded overlap, which removes the graded sharing and
+keeps the collisions (section 5); the Boolean registers on their marginal (section 8); teachers
+for lower layers' credit, which is the upper layers' Jacobian (section 6); the slow compartment
+routed to a share of tokens, which saves little time for its loss (section 6); the trials of
+section 1's list.
 
 ## Sources
 Green et al. 2017, Nature 546:101. Lyu, Abbott and Maimon 2022, Nature 601:92. Lu et al. 2022,

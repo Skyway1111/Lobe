@@ -46,6 +46,19 @@ So the next levers are the degenerate statistics visible now.
 11. Longer gradient spans help (0.011 carried) but not as predicted: writes do not learn to last,
     and the harmful half of writes stays. The two layers' memories instead learn to cover for each
     other. Surprise 2 is not what keeps writes harmful.
+12. A collision's compatibility follows how many addresses the pair shares: 6% at one (chance
+    4%), 31% at four, 85% at eight. Pairs sharing one or two addresses are 40% of a write's
+    overlap mass and nearly all of its harm, and that harm sits hundreds of bytes back (86% past
+    64). The code's useful similarity and its noise are the two ends of one statistic, so a bound
+    on the maximum overlap (field codes) removes the wrong end, and sparing recent queries
+    (protected writes) reaches none of it.
+13. A lower layer's true credit is not a function of the top error and the activations: teachers
+    fitted to it gain 0.03 of cosine over the identity, even given every stream above. The
+    missing transformation is the upper layers' per-token Jacobian.
+14. A router trained to drop the slow compartment at a quarter of tokens drops it at spaces,
+    markup and newlines and keeps it inside words: the compartment completes words and is idle at
+    their starts, where the byte is unpredictable anyway. The untrained model cannot spare a tenth
+    of tokens (0.02 bits by the kindest choice), so a compute policy has to be trained, not found.
 
 ## A training step
 
@@ -82,6 +95,15 @@ What the round points to next:
   today's bytes. A choice of budget, not a lever.
 - Reset trades against carried through window count and length (512 x 32: 1.716/1.541; 1,024 x
   16: 1.723/1.531): a way to have both, more windows without shorter ones, is untried.
+- The collision noise (surprise 12): pairs sharing one or two addresses hold 40% of a write's
+  overlap mass at chance compatibility. Discounting single-address matches at read time needs
+  either the pair space (N^2 rows) or a read nonlinear across the four memories, whose random
+  collisions are independent where their true similarity is shared; neither is cheap, so this
+  stays an observation with the untried idea below.
+- Compute by token (log 20): a learned router beats narrowing the slow code two to one, but the
+  slow compartment's share of a step is far below its share of multiply-adds, so it saves 5-17% of
+  the step at d 512-1,024 for 0.011-0.028 bits, dearer than depth or more steps. Closed unless a
+  part that dominates the step's time (the memory kernels at many sequences) becomes routable.
 
 ## Unlikely, with no reason found that they must fail
 
@@ -94,6 +116,9 @@ What the round points to next:
 - The next byte's embedding written as the value, no value map: untried; the value map already
   sees the byte through the stream.
 - Tried, refuted: the slow path's error written instead of u (1.747/1.535).
+- A read gated across the memories: each memory's read passed in proportion to the others'
+  agreement, since a one-address collision in one memory is independent of the others while a
+  shared context lights all four. Untried; the four memories' reads are summed linearly today.
 
 ## Log: results and priors, in order
 
@@ -168,3 +193,71 @@ Seed 0 against the candidate (2,048 x 16 product keys, Muon, 1,024-byte spans): 
    memories of 2,048 x 16 (eight times the values) 1.737/1.518: values keep paying, 0.007 then
    0.005 a doubling. The baselines at 1,024-byte spans read worse (the conv transformer 1.805,
    Gated DeltaNet 1.926/1.850), so each keeps its own best recipe, 256 x 64.
+
+Entries 13-20 are against the candidate at streams of one chunk, 1.723/1.531 (seed 0; three seeds
+1.723-1.728 and 1.530-1.534), and work through an outside review's seven proposals in its order of
+priority, each probed on the trained model before it was built.
+
+13. The probe the proposals rest on (eight 1,024-byte validation windows): a write's squared
+   overlap with the window's past reads is 1.85 and 2.88 a write in layers 2 and 3, two thirds of
+   it with reads whose next byte differs from the one written. By shared addresses, the compatible
+   fraction is 0.06 at one (chance 0.04), 0.31 at four, 0.85 at eight, and one- and two-address
+   pairs hold 40% of the mass; by lag, 86% of the incompatible mass is past 64 bytes and 53% past
+   256. The chain of writes through shared addresses is 143 and 197 deep over 1,024 steps. Prior
+   set by this: a proposal that acts on recent queries or on the maximum overlap acts on the wrong
+   part of the statistic.
+14. Proposal 1, sparse execution by dependencies and touched-row state: the state handling was
+   already in (F updated in place, int8 rows too, no whole-bank copies), and the dependency chain
+   is 2-3 times longer than the kernel's 64 chunks of 16, so scheduling by dependencies cannot
+   beat chunking. Chunks of 32 halve the chain but read the same loss at 7.95 ms a step against
+   7.47: the solve grows as the chunk squared. Closed; the kernel's levers are the queue's item 2.
+15. Proposal 2, protected writes (v with v . k = 1 sparing a sketch of recent queries): a sketch of
+   4 or 16 reads would cover 0.9% or 3.6% of the harm. For the harmful pairs, which share one
+   address, the protection is diagonal, which is the forgotten counts' write vector: null at every
+   horizon (0.99: 1.722/1.532; 0.995: 1.723/1.534; 0.998: 1.725/1.535). The off-diagonal terms
+   would spare only multi-address pairs, the compatible ones. Refuted.
+16. Proposal 3, addresses as a Reed-Solomon code (eight bands of 127, distinct codes sharing at
+   most one address; fixed weights, each side's argmax straight-through from its softmax):
+   1.751/1.575 on all four memories, 1.727/1.536 on one, at equal parameters. Its trained codes
+   share one address (29% of the overlap mass, 5% compatible) or all eight (71%, 43% compatible):
+   the bound removed the graded range (52-85% compatible in the candidate) and kept the
+   collisions, and its memories are worth 0.148 against 0.174. Refuted: the harm is in the minimum
+   overlap, which an upper bound does not touch. Code removed.
+17. Proposal 4, the exact token-mean term of weight gradients with the residual sampled: the mean
+   holds 22% of the hidden matrices' gradient energy trained and 66% at initialization;
+   importance sampling of the residual needs 54% of tokens for 1% variance against 53%
+   uncentered (uniform 98%), and Muon's update from the sampled gradient has cosine 0.72-0.87
+   with the exact one. The weight-gradient GEMMs are 0.96 ms of the 7.4 ms step. Null: the mean is
+   not the lever, and the predictable share falls with training rather than rises. Importance
+   sampling itself stays queued for the scaling points.
+18. Proposal 5, learned credit with randomized exact corrections: teachers fitted to the true
+   credit (linear 16k parameters a layer, gated by the stream 49k, an MLP 98k, or given every
+   stream above) reach cosine 0.18/0.28/0.44 per token at layers 0-2 against the identity's
+   0.15/0.24/0.41, residual energy 0.95/0.86/0.62, parameter-gradient cosine 0.20/0.40/0.66
+   (0.15/0.23/0.55 through Muon). And with credit supplied at the stream each layer's own
+   backward remains (4.44 of 6.50 ms of kernel time), so a cheap step costs a full one and audits
+   only add. Refuted on the teacher and on the cost; the inequality holds only for a teacher that
+   predicts parameter gradients, which is the memory's adjoint.
+19. Proposal 6, registers trained on their state's exact marginal (for one F_2 register the soft
+   recurrence is the forward algorithm, so backprop through it is the posterior's gradient):
+   increment 0.30-0.35 at 32 bits against straight-through's 0.29-0.45 on 3 seeds, held-out rules
+   alike. Neither controller resolves into operations (softmax peak 0.64-0.84, the marginal
+   0.24-0.31 from binary where uniform is 0.25): both run the registers as analog mixers, and the
+   soft-trained model collapses under hard execution (0.375 to 0.070). The limit is identifying
+   the program from two demonstrations (search 0.88), not temporal credit. Null; code removed.
+20. Proposal 7, computation routed by a learned gate: the slow compartment (72% of a layer's
+   multiply-adds) run only on the tokens a router keeps, a fixed share of a batch's, costs
+   0.003/0.004 at a tenth skipped, 0.011/0.010 at a quarter and 0.028/0.027 at half, where
+   narrowing the slow code by the same compute costs 0.026/0.023 and 0.054/0.048: routing beats
+   width two to one. The router skips spaces, markup and newlines (78-100%) and keeps letters
+   (94-96%): the compartment completes words and is idle at their starts, where the byte is
+   unpredictable anyway (2.6 bits against 1.3) and the convolution, latch and memory carry what
+   there is. The untrained candidate tolerates none of it (a tenth zeroed by the smallest slow
+   output 0.02; by a first-order oracle 0.38, as random): a compute policy has to be trained. The
+   time it buys is small because the compartment's share of a step is far below its share of
+   multiply-adds: at d 128 the gather costs more than it saves (7.99 against 7.47 ms), at d 512 a
+   quarter saves 5% (48.4 against 51.0, 1.569/1.388 against 1.558/1.378), at d 1,024 a quarter
+   6% and half 17%. Five percent of the step for 0.011 bits is dearer than depth (19% for
+   0.004-0.008) or more steps (5% buy about 0.004). Not kept; code removed. Prior: of the seven,
+   only this one found a lever at all, and it is the architecture's own compute-quality curve, not
+   a free part of it.

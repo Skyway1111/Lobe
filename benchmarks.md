@@ -31,6 +31,8 @@ two memory layers). The compiled forward matches eager to 4e-5 with or without c
 | top k 28 of 448 over 64 x 256 rows (`top`, any N) | 0.122 ms; 16-bit 0.076 ms | `torch.topk` 0.456 ms |
 | linear scan `lscan`, 64 x 256 x 128, forward and backward | 0.49 ms | |
 | optimizer step, the text Lobe: Muon on 24 hidden matrices (3 shape batches), its step one CUDA graph | 0.61 ms (1.96 uncaptured) | fused AdamW on the other 43: 0.125 ms; AdamW on all, foreach 0.55, fused 0.16 |
+| the candidate's step as kernel time, eager: forward / backward | 2.06 / 4.44 ms | the 30 hidden matrices' weight-gradient GEMMs 0.96 ms (24.7 GFLOP) |
+| the slow compartment run on the 75% / 50% of tokens a router keeps (not kept, design.md section 6), graphed steps | d 128: 7.99 ms against 7.47; d 512 (16 x 1,024, 11.8M): 48.4 against 51.0; d 1,024 (46M): 158 / 140 against 169 | 5-17% of the step where the compartment is 72% of a layer's multiply-adds |
 | quaternion prefix product, 64 x 256 x 8, forward and backward | 0.36 ms (Triton scan, closed-form gradient) | 13.65 ms as torch doubling steps |
 | `structure` recall256, `lobe2-text`, one worker | 1.6 min | 1.00 / 0.90 / 0.53 at 256 / 512 / 1,024 pairs |
 | `structure` rename, `lobe2` x 2 seeds, 2 workers | 0.9 min | |
@@ -49,15 +51,19 @@ path to 2e-7 and one call matches two carried ones to 2.4e-7. The step kernel it
 dependent L2 round trip a step (0.26 us forward, 0.5 backward): latency, not arithmetic, since four
 values a program in place of sixteen gained 9% and sixteen times the sequences cost 2.4 times.
 Chunks shorten that chain sixteenfold for about three times the arithmetic, so the chunked kernel
-wins up to about one sequence an SM and ties at 256. F carried is updated in place, so a decoded
-byte touches only the rows its codes select: the int8 bank is no longer converted whole each call,
-and the backward copies F only when the caller keeps it (no carried training state at `--chunks 1`,
-so no copy). The fp32 writes and the backward add with atomics, so a run's last bits vary between
-repeats: three runs of the candidate's seed 0 read 1.723-1.724 reset and 1.531-1.534 carried (as
-wide as its seeds), an agent's chaotic returns by a goal or more on one seed (the maze 4.76 and
-6.08; the step kernel repeated exactly). Over 12 seeds of the maze (uniform product-keyed memories)
-it reads 5.81 (sd 1.15) against the step kernel's 6.30 (0.96), paired -0.50 +- 0.43, the last six
-seeds even (5.91 against 5.95).
+wins up to about one sequence an SM and ties at 256. Chunks of 32 read the same loss at 7.95 ms a
+step against 7.47 (the solve grows as the chunk squared and the tiles spill), so 16 stays.
+Scheduling writes by their dependencies instead (two writes with disjoint supports commute) cannot
+shorten the chain: on the candidate's codes the longest dependent chain of writes through shared
+addresses is 143 and 197 steps over 1,024 (layers 2 and 3), longer than 64 chunks. F carried is
+updated in place, so a decoded byte touches only the rows its codes select: the int8 bank is no
+longer converted whole each call, and the backward copies F only when the caller keeps it (no
+carried training state at `--chunks 1`, so no copy). The fp32 writes and the backward add with
+atomics, so a run's last bits vary between repeats: three runs of the candidate's seed 0 read
+1.723-1.724 reset and 1.531-1.534 carried (as wide as its seeds), an agent's chaotic returns by a
+goal or more on one seed (the maze 4.76 and 6.08; the step kernel repeated exactly). Over 12 seeds
+of the maze (uniform product-keyed memories) it reads 5.81 (sd 1.15) against the step kernel's 6.30
+(0.96), paired -0.50 +- 0.43, the last six seeds even (5.91 against 5.95).
 
 What did not pay: the gathered rows saved for the backward (67 MB a layer, 160 us to read back
 against walking F back); each match tile as one 3-D compare (twice the time of a loop over
