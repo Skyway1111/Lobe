@@ -125,7 +125,7 @@ Reproduce the text candidate with
 Seeds 0 to 4 form the paired comparison. Omit `+square+kall` for its baseline. Raw trial results
 and checkpoints are in `data/research-nov7/`. The current text candidate, Muon and the
 product-keyed fast memory (section 5):
-`python -m lobe.tasks text lobe-predict+f1024+pk32+fdv64+fh4+pkr16+fk8+r0+raw+uniform+latch+h2+b16+n500+square+kall+carry --data enwik8 --lr 0.012 --T 1024 --batch 16 --chunks 2`.
+`python -m lobe.tasks text lobe-predict+f1024+pk32+fdv64+fh4+pkr16+fk8+r0+raw+uniform+latch+h2+b16+n500+square+kall+carry --data enwik8 --lr 0.012 --T 1024 --batch 16 --chunks 1`.
 
 **What training builds.** The earlier layer (one normalized code, usage-divided keys, the fast
 compartment in every layer, 1.768 carried) was taken apart on enwik8's validation. Its fast code
@@ -426,7 +426,18 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   1.738/1.523 and sixteen of 1,024 x 8 1.745/1.527. Under four memories, not kept (one seed each):
   memories in layers 1-3 (1.753/1.537), four active units a memory (1.745/1.534), the write gate
   (1.744/1.527), the latch 64 wide (1.743/1.532; 32 wide 1.749/1.539), and the memory storing
-  what the slow compartment's last output did not predict (1.747/1.535).
+  what the slow compartment's last output did not predict (1.747/1.535). Tying the head to the
+  byte embedding costs 0.030 (1.765/1.560); without the convolution, latch or not, 1.794/1.581.
+- Streams of one chunk, fresh windows every step and no state carried across optimizer steps
+  (`--chunks 1`): 1.723-1.728 reset and 1.530-1.534 carried on three seeds against 1.735-1.737 and
+  1.529-1.532 with two, 0.011 better reset (four chunks: 1.746/1.530). Carrying streams halves the
+  independent windows a step sees, and reset depends on that variety, as on batches below 16
+  (2,048 x 8: 1.760); the memory learns to use its state within each 1,024-byte window, so carried
+  evaluation keeps its gain. 512 x 32 trades the two (1.716/1.541). Six and eight layers at equal
+  parameters (memories in the top two) read 1.719/1.523 and 1.721/1.524 at 22% and 52% longer
+  steps, not kept. Eight memories of 2,048 x 16 (eight times the values) read 1.737/1.518: values
+  keep paying about 0.005 a doubling past twice. The baselines keep their own best recipe, 256 x
+  64: at 1,024-byte spans the conv transformer reads 1.805 and Gated DeltaNet 1.926/1.850.
 - Allotting state by layer is flat: layer 2 4,096 x 16 with layer 3 the latch alone, 2,048 x 24
   with 1,024 x 16, 4,096 x 12 with 1,024 x 16, and the mirror 1,024 x 16 with 2,048 x 24, at
   equal state and parameters, read 1.740-1.747 and 1.564-1.572 (one seed each), within the even
@@ -735,15 +746,17 @@ stays in the section each item names.
 
 **Next, in order.**
 
-1. musings.md's levers, in its order: the credit horizon matched to the memory's first.
-2. The sparse delta kernel on int8 rows: gather, dequantize, write and requantize only the k rows
-   a step touches, with the full-bank copies (stage 3's open item), so int8 state costs no time.
+1. Speed at the new shape: the Lobe's eager step at 1,024 x 16 is 19% longer than the conv
+   transformer's at 256 x 64 (13.37 against 11.24 ms), which roughly evens the reset lead at equal
+   time. The sparse kernel steps 1,024 times on 64 programs (B x memories); parallel over the
+   sequence (chunks of the scan) or over value blocks, compiled timing, and the full-bank copies.
+2. The sparse delta kernel on int8 rows (with 1), so int8 state costs no time.
 3. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
    share (section 5); consolidation's null (section 6).
 4. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3
    (a nonzero) S3, with a = 1 a count mod p; the test for counts mod 7 (section 10).
 5. Growth when a code fills (section 10's last item).
-6. Stage 5's scaling points, every model on the adopted optimizer, with variance-controlled
+6. Stage 5's scaling points, every model on its own best recipe, with variance-controlled
    sampling of weight-gradient terms at d 512 and up (an outside review measured the share kept
    at fixed variance falling from 86% at initialization to 55-65% trained; not yet replicated).
 

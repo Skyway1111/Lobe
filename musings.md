@@ -58,34 +58,40 @@ horizon and writes half the time to no purpose.
 
 ## Levers, by how directly an observation drives them
 
-1. Tried: 1,024-byte spans, adopted (0.011 carried, design.md section 5); the mechanism was not
-   the one predicted (surprise 11).
-2. The write rate given the memory's own surprise, |u - F k|, already in the kernel's registers in
-   predict mode: write on prediction error, as dopamine neurons teach. Fewer needless writes let
-   associations outlive the 2k window. Surprises 1, 3, 11: with the horizon ruled out, the write
-   rate's blindness to the memory's state is the leading explanation of the harmful half. Needs
-   the kernel: beta becomes a function of the state.
-3. int8's saved bytes spent on addresses: 8,192 x 16 in int8 is today's 264 KiB a stream. Surprises
-   5, 3. Returns are diminishing (1,024 to 2,048 gave 0.006).
-4. Several narrow memories a layer, each with its own key and rate (2 of 1,024 x 16 at equal
-   state): a harmful write in one leaves the other's associations alone. Surprises 9, 1.
-5. The front end: a convolution on the fast key's path, a gated local mix, one on the write-back.
-   Surprises 6, 10.
-6. More active units where addresses are many (16 of 2,048): 4 hurt at 256 and 1,024, so graded
-   similarity matters, and at 2,048 the overlap is low. Surprise 5.
-7. The memory lower in the stack (layers 1-2 or 1-3): layer 2's is the valuable one and feeds the
-   rest. Surprise 8.
+Worked through (the log below has each result and what it changed):
+
+1. The credit horizon: 1,024-byte spans adopted; then streams of one chunk, carried training
+   dropped (reset 0.011 better).
+2. The write rate seeing the memory's error: two-pass version null; it learns the predicted sign,
+   weakly. The in-kernel version is not worth building on this evidence.
+3. Addresses: saturated on enwik8 at 2,048 a memory, yet retention is capacity-limited; they pay
+   where a task asks to remember (learning after training, recall, an episode).
+4. Several memories: four of 1,024 x 16 with shared rank-16 keys, the largest gain of the round.
+5. The front end: the width-4 convolution stays essential; key, gated and write-back variants do
+   not add.
+6. More active units: 16 for one memory, 8 within several; no stacking.
+7. Memories lower in the stack: worse at this budget. Depth to 6 helps a little, at 22% time.
+
+What the round points to next:
+
+- Speed. The candidate's step is 19% longer than the conv transformer's, enough to even the reset
+  lead at equal time; the 1,024-step sequential kernel on 64 programs is the obvious target.
+- Values keep paying about 0.005 a doubling: in int8, eight times today's values is 2.3 times
+  today's bytes. A choice of budget, not a lever.
+- Reset trades against carried through window count and length (512 x 32: 1.716/1.541; 1,024 x
+  16: 1.723/1.531): a way to have both, more windows without shorter ones, is untried.
 
 ## Unlikely, with no reason found that they must fail
 
 - Tried, null: Muon on the byte embedding and head (1.745/1.552 against 1.744/1.552).
-- One memory bank shared by layers 2 and 3: pooled addresses, layer 3 reading what layer 2 wrote.
+- One memory bank shared by layers 2 and 3: layer 3's read at a step needs layer 2's read at the
+  same step, so a shared bank means interleaving both layers inside the kernel's step loop; not
+  tried, its cost is the reason.
 - int4 state trained for, its bytes spent on twice the addresses int8 allows (int4 cost 0.006
   untrained).
-- The next byte's embedding written as the value, no value map: 16-wide values may mostly store
-  which byte follows.
-- The slow path's error written instead of u: the memory never stores what the weights already
-  know.
+- The next byte's embedding written as the value, no value map: untried; the value map already
+  sees the byte through the stream.
+- Tried, refuted: the slow path's error written instead of u (1.747/1.535).
 
 ## Log: results and priors, in order
 
@@ -150,3 +156,13 @@ Seed 0 against the candidate (2,048 x 16 product keys, Muon, 1,024-byte spans): 
    (rank-16 keys at the old width read 1.744/1.539), yet a latch 64 wide paying for 96 more slow
    units is even (1.735/1.531): at equal parameters the parts now trade near balance. Tying the
    head to the byte embedding costs 0.030 (1.765/1.560), refuted.
+12. Retrospection on carried training, a pillar since the start: with 1,024-byte spans, streams of
+   one chunk (fresh windows every step, no state carried across steps) read 1.723/1.531 against
+   1.735/1.529 with two, and four read 1.746/1.530. Carrying streams halves the independent
+   windows a step sees, and reset depends on that variety (as it did on batches below 16); the
+   memory learns to use state within each window, so carried evaluation keeps its full gain.
+   Without the convolution, even with the latch, 1.794/1.581: still essential. Six layers at equal
+   parameters (memories in the top two, slow code 268) 1.732/1.524: depth helps a little. Eight
+   memories of 2,048 x 16 (eight times the values) 1.737/1.518: values keep paying, 0.007 then
+   0.005 a doubling. The baselines at 1,024-byte spans read worse (the conv transformer 1.805,
+   Gated DeltaNet 1.926/1.850), so each keeps its own best recipe, 256 x 64.

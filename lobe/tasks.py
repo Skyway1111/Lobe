@@ -56,6 +56,8 @@ FLAGS = {
     "h2": {"hash_from": 2},
     "h3": {"hash_from": 3},
     "h1": {"hash_from": 1},
+    "h4": {"hash_from": 4},
+    "h6": {"hash_from": 6},
     "mean": {"mean": True},
     "forget": {"usage": True, "forget": 0.99},
     "breg16": {"bregs": 16},
@@ -258,7 +260,8 @@ def text(
         tag = (("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if seed == 0 else f"-seed{seed}")
                + ("" if chunks == 8 else f"-ch{chunks}") + ("" if not jump else f"-jump{jump:g}")
                + ("" if d == 128 else f"-d{d}") + ("" if batch == 64 else f"-b{batch}")
-               + ("" if T == 256 else f"-T{T}") + ("" if wd == 0.05 else f"-wd{wd:g}"))  # fmt: skip
+               + ("" if T == 256 else f"-T{T}") + ("" if wd == 0.05 else f"-wd{wd:g}")
+               + ("" if layers == 4 else f"-L{layers}"))  # fmt: skip
         torch.save(net.state_dict(), DATA / f"{data}-{name}{tag}.pt")
 
 
@@ -551,6 +554,7 @@ if __name__ == "__main__":
     p.add_argument("--d", type=int, default=128, help="width")
     p.add_argument("--window", type=int, default=256, help="validation windows and chunks")
     p.add_argument("--wd", type=float, default=0.05, help="weight decay")
+    p.add_argument("--layers", type=int, default=4)
     a = p.parse_args()
     AMP = a.amp
     if a.task == "text":
@@ -566,6 +570,7 @@ if __name__ == "__main__":
             d=a.d,
             window=a.window,
             wd=a.wd,
+            layers=a.layers,
         )
     elif a.task == "persist":
         persist(a.names, a.data, lr=a.lr, jump=a.jump)
