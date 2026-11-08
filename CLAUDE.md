@@ -17,6 +17,12 @@ Speed: [benchmarks.md](benchmarks.md).
   in design.md's trials.
 - Ad hoc scripts go outside the repository.
 - All runs should have a timeout and have an estimated time of 10 minutes or less (unless otherwise specified why it should be longer)
+- All runs should have streaming/unbuffered output
+
+## Design rules
+- Any solution or additions can NOT degenerate into being a 'lookup table', this approach does NOT scale to large volumes of information.
+- All designs must be generic enough to be used in any of the contexts mentioned above in # Lobe.
+- Designs must be built around functionality and practicality, if your design improves performance for 2x the cost of serving/training that is NOT a successful design.
 
 ## Run
 
