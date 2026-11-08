@@ -59,8 +59,9 @@ convolution:
   (`fast_heads`, each its own key, values and rate), four of 1,024 x 16 read 0.023 better again
   at twice the values, about half today's bytes in int8 (section 5). Each memory's read is gated
   by its agreement with the others (`agree`): times 2 sigmoid(w cos + b), with cos taken between
-  its output and the others' summed. A collision in one memory is independent of the others, so
-  the gate discounts it (0.003 carried at equal time, section 5). When served, every unit can
+  its output and the others' summed. A collision in one memory is mostly not another's (shared a
+  fifth to a quarter of the time, though 3.6-3.8 times chance, section 5), so the gate discounts
+  it (0.003 carried at equal time, section 5). When served, every unit can
   split in two by fixed random planes on the shared key projection (`grown`). Each child inherits
   its parent's row, so the read is unchanged at the split and a passage holds longer (section 5).
 - **Latch.** What training built for itself out of the fast compartment (below), given its own
@@ -508,8 +509,46 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   143 and 197 deep over 1,024 steps (the field code's 145 and 149), longer than the kernel's 64
   chunks of 16: scheduling writes by their dependencies cannot shorten the critical path below
   chunking's, and chunks of 32 are slower (benchmarks.md).
-- A read gated across the memories (`agree`, section 1), for the collisions above: a one-address
-  collision in one memory is independent of the others, while a shared context lights all four.
+- Across memories (the sequential candidate, seed 0, 16 windows; a third outside review's
+  measurement, reproduced): on pairs past 64 bytes whose bytes differ and that share at most two
+  addresses in any memory, the four memories' squared overlaps correlate 0.141 and 0.177 (layers 2
+  and 3), and a collision in one (5.3% and 6.9% of such pairs) makes one in another 3.8 and 3.6
+  times as likely: correlated, yet shared by another memory only 20-25% of the time.
+- Addresses as pairs of primitives (the third review's degree-two ANOVA code: a memory
+  scores 45 primitives from the shared rank-16 projection, keeps 4 and addresses their 6 pairs,
+  990 rows weighted v_i v_j, so one shared primitive shares no row; slow code 504 for equal
+  parameters): 1.719-1.721/1.523-1.525 on three seeds against 1.714-1.716/1.518-1.520, worse on
+  each by 0.005-0.007 reset and 0.004-0.007 carried. The compatible share of a read's squared
+  overlap with the window's writes rises (0.282 against 0.257 in layer 2, 0.251 against 0.240 in
+  layer 3) while the memories are worth no more (every read zeroed: 0.138/0.297 against
+  0.141/0.299), and the top 5 primitives' 10 rows read the same (1.7206/1.5248), so neither the
+  interference nor the active rows are the cost. Hypothesis: one set of 45 scores is a coarser
+  view of the input than two sides of 32; the check is the pair code over two sides (pairs (i, j)
+  of side a's i and side b's j, the product key's own grid). Not kept.
+- The values as the keys' latent (the third review's: each memory stores the shared rank-16
+  projection z its addresses come from, W_uf removed, slow code 516 for equal parameters, so a
+  read is a legal input to the key encoder and a second read could follow the first):
+  1.716-1.720/1.524-1.528 on three seeds, worse on each by 0.002-0.006 reset and 0.005-0.009
+  carried. Untied, a linear bridge fitted from the true values to their own addresses recovers
+  30-32% (layer 2) and 44-46% (layer 3) of the eight (the review's 31% and 44%). Tied, a read's
+  code holds 6-9% of the next step's addresses (chance 0.8%): a read sums the latents its eight
+  addresses stored, and the sum of latents is no latent. All four memories store the same 16
+  numbers, and they are worth less (0.131/0.284 against 0.141/0.299). The second read was not
+  built: the first names no address.
+- Values in turning frames (the third review's lazy change of coordinates: F_t = P_t M_t
+  with P_t a running product of input-driven rotations, so M stores P^-1 u and is read P M q,
+  exactly, touching no other row; 8 phases a memory or 4 quaternions, turned from the shared
+  rank-16 projection, starting at the identity): 1.7425/1.5665 as phases and 1.8607/1.8132 as
+  quaternions (seed 0, against 1.7137/1.5181). The controller leaves the identity: layer 3's
+  phases turn a median 202 rad over 256 bytes and its memory is worth 0.001 (layer 2's stays near
+  it and takes over, 0.120/0.256), and the quaternions turn about 2.7 rad a byte in both layers,
+  whose memories are then worth nothing. With each turn scaled by 1/64 the phases still drift
+  2.7-2.9 rad over 256 bytes (1.7165/1.5247). A value read back turned by every rotation since
+  its write is noise unless the data turned alike; text has no frame to track and nothing holds
+  the frames still, and neither MNIST nor the maze (whose agent sees its own cell) has one. Not
+  kept.
+- A read gated across the memories (`agree`, section 1), for the collisions above: a sparse
+  collision in one memory is mostly absent from the others, while a shared context lights all four.
   At equal training time (the candidate given 2,618 steps for the gate's 4.7% of the step) it reads
   1.718-1.723/1.523-1.529 on three seeds against 1.719-1.724/1.526-1.530, 0.001 reset and 0.003
   carried better on every seed. Each gate fixed at its mean reads 1.738/1.555, so the gain is the
@@ -663,6 +702,16 @@ against 0.9865-0.9879 (paired seeds 0-2), the maze 7.92-10.29 goals against 9.09
 two seeds of three; like the 0.1M text model, too small for what the block adds. Kept for text
 from 0.9M; the domains keep the parallel block.
 
+The cascade completed (a third outside review's: the latch first, the memories reading
+LN(h + its output) plus the convolution's term, then the slow code; one more LayerNorm a memory
+layer): 1.7128-1.7153/1.5183-1.5205 on three seeds against 1.7137-1.7160/1.5181-1.5204, null. The
+latch's output moves 36% and 42% of the memories' addresses (layers 2 and 3), yet neither the
+compatible share of their overlap with past writes (0.255 against 0.257 in layer 2) nor their worth
+(every read zeroed: 0.142/0.299 against 0.141/0.299) changes: different addresses, no better.
+Hypothesis: the latch, a local mixer of about 4 steps, gives the keys nothing the convolution's 4
+bytes and the lower layers' latches have not; the check is the cascade with the convolution's term
+taken off the memories' input. Not kept.
+
 **Trials.** Section 1's table holds the current layer's. On the earlier two-code layer at 2e-3
 (1.901 carried), choices the current layer keeps: no phase rings 1.829 (rings 4 of 16: 1.846);
 the convolution essential (width 2: 2.037, none: 2.205, 8 with no rings: 1.823); 8 active fast
@@ -766,6 +815,17 @@ saves), 48.4 against 51.0 at d 512 (16 x 1,024, 11.8M parameters, 1.569/1.388 ag
 at 6e-3) and 158 / 140 against 169 at d 1,024 (46M) for a quarter / half. Five percent of the step
 for 0.011 bits is dearer than depth (19% for 0.004-0.008, section 5) or more steps (5% buy about
 0.004 on the curve), so the slow compartment runs at every token.
+
+Nor on a clock of its own (a third outside review's: computed at events and its output held until
+the next, every other part at every byte; one seed). At d 128, every 4th or 7th byte reads
+1.906/1.688 and 1.905/1.689; separators (25% of bytes) 1.866/1.661 and word starts (15%)
+1.865/1.674. Content events beat periodic ones by 0.040 reset at either rate, as shift-equivariance
+predicts, but any clock costs 0.15 against every byte (1.714/1.518), and at d 512 word starts cost
+0.122/0.118 (1.667/1.482 against 1.545/1.364). The compartment is 25% of the graphed step at d 128
+and 49% at d 512 (benchmarks.md), so events at 15% of bytes could at best take the step to 0.79 and
+0.58 of itself, worth about 0.016 and 0.046 bits on the 10,000-step curves. 74% of the loss is at a
+word's later letters (+0.19 bits each, where every byte reads 1.21): the compartment completes
+words, as the router found, and needs each new letter.
 
 **Bytes to the quality.** Three mechanisms.
 
@@ -1036,6 +1096,39 @@ demonstrations and executed (an outside review's proposal, with a learned propos
 library) would remove those, but its candidates would be this task's family of rules, the
 benchmark-specific primitive the design rules exclude; not built.
 
+The likelihood, made exact (a third outside review's correction: that marginal was the register's
+state, read through a nonlinear network, and p(y | E[s]) is not E[p(y | s)]). A 2-state chain on
+the output of `lobe2`, started from the first query step's stream: beta_{t+1} = beta_t T(z_t),
+state s emitting each bit with sigma(e_s(z_t)). Every variant has the same branch and parameters
+(lab, 6 seeds, whole queries):
+
+| the branch read as | 8 bits | 32 bits | held-out rules, 32 |
+|---|---|---|---|
+| nothing (the head alone) | 0.488 | 0.293 (0.24-0.33) | 0.357 |
+| its mean state, sigma(sum_s beta_s e_s) | 0.481 | 0.371 (0.25-0.46) | 0.371 |
+| the mixture, sum_s beta_s sigma(e_s) | 0.557 | 0.485 (0.35-0.56) | 0.423 |
+| the mixture, each step's weights its own (no chain) | 0.47 | 0.33 (0.25-0.42) | 0.37 |
+| the state hard, straight-through | 0.48 | 0.40 (0.31-0.48) | 0.41 |
+| the joint, conditioned on the outputs (its own at test) | 0.43 | 0.33 (0.16-0.57) | 0.38 |
+
+Both the chain and the exact mixture are needed: the chain read at its mean gains less than half as much, the
+mixture without the chain nothing. Whole outputs consistent with both demonstrations rise from
+0.39-0.47 to 0.50-0.72. On one seed of three the chain's state follows the rule's latent bit
+(correlation 0.48); on the others it does not (-0.02, 0.02), so what it holds there is open. That
+chain starts where the task's query starts. Without that (`chain2b`, `layer.Chain`): the chain runs
+from the sequence's first step and restarts, with a learned chance, at a state the stream names.
+Through `structure`, 6 seeds, increment at 8 / 16 / 32 bits reads 0.48-0.58 / 0.40-0.53 /
+0.34-0.51 (means 0.533 / 0.461 / 0.447) against `lobe2`'s 0.46-0.50 / 0.34-0.44 / 0.23-0.42 (0.476 /
+0.392 / 0.348), better at 32 bits on 5 seeds of 6, and held-out rules at 32 bits 0.401 against
+0.359; a run takes 84 s against 67. Its gain is mostly the query's tail: a bit right given every
+earlier one, from the twelfth on, 0.982-0.997 against 0.968-0.990 (lab), the first three bits
+0.59-0.68 against 0.64. Rename's two hops gain too (0.634-0.645 against 0.612-0.630 on the same 6
+seeds, every seed; one hop 0.975-0.982 against 0.978-0.983). Kept for rules (`lobe2+chain2b`). On
+text the categorical mixture of two softmaxes (the head twice as wide, paid from the slow code at
+468) reads 1.7175/1.5208, with the chain 1.7193/1.5241 and at its mean state 1.7189/1.5237, against
+1.7137/1.5181: the mixture beats the mean state (0.0014/0.003) but not the parameters it takes, so
+text keeps one head.
+
 **Recall** (the text layer with forgotten counts, both layers with a fast compartment; one seed,
 3,000 steps at 3e-3; without the counts, N_f 256 reads 0.97-0.98 / 0.90-0.91 / 0.55-0.56, and
 signed keys 1.00 / 0.92 / 0.57):
@@ -1106,6 +1199,19 @@ maps, each map's p x p 0/1 matrix multiplied in the scan, read the same on every
 pairs its forward and backward are identical to 1e-15 in float64: 5.7 times faster forward and
 backward at the tests' shape, 21 times forward at length 1,024. A mod 7 run takes 48 s against
 2I's 37 (three workers; as matrix products 2.8 times 2I's time).
+
+One group for every count (a third outside review's): registers in PSL(2, F_29), whose 12,180
+elements have orders 2, 3, 5, 7, 14, 15 and 29 and include S3. Each step's element is U(a) L(b)
+U(c) L(d), four shears each the argmax of its own softmax over F_29 (the four reach every element),
+composed as integer matrices by doubling and read as the images of the projective points 0, 1 and
+infinity; the backward is `Affine`'s gather, a shear's gradient taken with the others at their
+argmax (equal to a sequential adjoint to 1e-14). One register (160k parameters) or four (240k) on
+`lobe2-norings`, 3 seeds: parity 0.51-0.52, mod 5 0.21-0.24, S3 0.17 and mod 7 0.15-0.16 at length
+1,024, chance on every count. The controller never settles: a symbol's commonest element takes
+1-14% of its steps, and elements of the order the count needs come at the group's own rate (parity
+0-4%; mod 5 12-22% against 13% of the group). A shear moved by one is an unrelated element, so the
+gradient has no path toward an order, where 2I's continuous turn and F_p's (a, b) each give one.
+Not kept.
 
 Relatives. Linear attention is the fast compartment's dense corner: one compartment, dense
 keys, every token written without correction, the state dropped at the window's edge (Schlag
@@ -1188,14 +1294,18 @@ Research questions not yet in section 9's queue.
 - Counts by any group: affine registers over F_p count mod p exactly (section 8), but registers
   over several primes find a count on one seed of three. Routing a count to the registers that can
   hold it, and composite moduli through several primes (mod 6 over F_2 and F_3) or a multiplier of
-  that order (Z_9 inside F_19's), are untested.
+  that order (Z_9 inside F_19's), are untested. One group holding every count, PSL(2, F_29) chosen
+  by four shears, learns none: its controller gets no gradient toward an element's order (section
+  8).
 - Recall at scale: capacity follows N_f (section 8); 100k tokens of distinct facts need N_f in the
   tens of thousands, which the sparse kernel affords: a step touches k rows, F updated in place.
 - Rules from examples: increment from two demonstrations at 0.35-0.43 of 32-bit queries, half of
-  what they determine, its errors a rule misidentified in the first bits rather than execution
-  drifting (section 8); neither registers trained by exact inference (section 8) nor a protected
-  write (null on text, where the harm sits hundreds of bytes back, section 5) move it; a
-  value-to-address consistency for two hops is untried.
+  what they determine, its errors mostly a rule misidentified in the first bits (section 8); neither
+  in-layer registers trained on their state's marginal (section 8) nor a protected write (null on
+  text, where the harm sits hundreds of bytes back, section 5) move it, and values tied to the
+  keys' latent do not make a read an address (section 5). An output chain read as an exact mixture
+  (`chain2b`) lifts 32-bit queries from 0.35 to 0.45, nearly all in the tail, and to 0.49 started
+  at the query (section 8): what its state holds, and the first bits, are open.
 - Persistent memory forgets only by overwrite and by the counts' 1% a step: whether that holds a
   long stream's knowledge, or a decay gate is needed (Gated DeltaNet's mechanism, judged against
   it).

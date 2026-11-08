@@ -80,6 +80,7 @@ FLAGS = {
     "lookahead": {"lookahead": True},  # text: average five fast steps with their starting weights
     "agree": {"agree": True},
     "seq": {"seq": True},  # the slow code after the memories and latch: a sequential block
+    "chain2b": {"chain": 2, "chain_bits": True},  # output: a 2-state chain's mixture
 }
 FLAGS |= {
     f"n{n}": {"N": n} for n in range(64, 8193, 4)

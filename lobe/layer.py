@@ -841,10 +841,12 @@ class Embedding(nn.Embedding):
 
 class Net(nn.Module):
     """inp: vocabulary size (tokens) or feature width (vectors); out: logits a step. bidir: odd
-    layers scan backward; last: the head reads the final step only."""
+    layers scan backward; last: the head reads the final step only. chain S: the output a mixture
+    over S latent states (`Chain`); chain_bits: each output a Bernoulli (its logit returned), else
+    one categorical (log-probabilities returned); its carried state follows the layers'."""
 
     def __init__(self, kind, inp, out, d=128, layers=4, tokens=True, bidir=False, last=False,
-                 hash_from=0, **kw):  # fmt: skip
+                 hash_from=0, chain=0, chain_bits=False, **kw):  # fmt: skip
         super().__init__()
         self.bidir, self.last = bidir, last
         self.embed = Embedding(inp, d) if tokens else nn.Linear(inp, d)
@@ -852,7 +854,8 @@ class Net(nn.Module):
         self.layers = nn.ModuleList([KINDS[kind](d, **kw, **({"hash": False} if i < hash_from else {}),
                                                  **({"shared": shared} if kind == "rwkv7" else {}))
                                      for i in range(layers)])  # fmt: skip
-        self.ln, self.head = nn.LayerNorm(d), nn.Linear(d, out)
+        self.ln = nn.LayerNorm(d)
+        self.head = Chain(d, out, chain, chain_bits) if chain else nn.Linear(d, out)
 
     def forward(self, x, states=None):
         h = self.embed(x)
@@ -862,8 +865,54 @@ class Net(nn.Module):
             h, s = layer(h.flip(1) if flip else h, None if states is None else states[i])
             h = h.flip(1) if flip else h
             new.append(s)
+        if isinstance(self.head, Chain):  # every step moves the chain, so it reads them all
+            q0 = states[len(self.layers)] if states and len(states) > len(self.layers) else None
+            o, q = self.head(self.ln(h), q0)
+            new.append(q)
+            return (o[:, -1:] if self.last else o), (new if states is not None else None)
         z = self.ln(h[:, -1:] if self.last else h)
         return self.head(z), (new if states is not None else None)
+
+
+class Chain(nn.Module):
+    """An output head over S latent states: p(y_t) = sum_s beta_t(s) p(y_t | s, z_t), the mixture of
+    each state's distribution (the exact marginal over the state, not the distribution at the mean
+    state), with beta_t = r_t softmax(W_i z_t) + (1 - r_t) beta_{t-1} T(z_{t-1}): a chain moved by
+    the stream, restarted with a learned chance r_t = sigmoid(w_r . z_t - 2) at a state the stream
+    names. The recurrence is affine in beta, solved by doubling. Returns (logits, the next step's
+    prior beta T)."""
+
+    def __init__(self, d, out, S, bits):
+        super().__init__()
+        self.S, self.out, self.bits = S, out, bits
+        self.emit, self.move = nn.Linear(d, S * out), nn.Linear(d, S * S)
+        self.restart, self.at = nn.Linear(d, 1), nn.Linear(d, S)
+        self.start = nn.Parameter(torch.zeros(S))
+        nn.init.zeros_(self.move.weight), nn.init.zeros_(self.move.bias)  # uniform moves at first
+
+    def forward(self, z, q0=None):
+        B, T, S = *z.shape[:2], self.S
+        z = full(z)
+        r = torch.sigmoid(self.restart(z) - 2)  # (B, T, 1)
+        Tm = torch.softmax(self.move(z).view(B, T, S, S), -1)  # from state (row) to the next
+        eye = torch.eye(S, device=z.device).expand(B, 1, S, S)
+        A = (1 - r[..., None]) * torch.cat([eye, Tm[:, :-1]], 1)  # beta_t = beta_{t-1} A_t + c_t
+        c = r * torch.softmax(self.at(z), -1)
+        k = 1
+        while k < T:  # the prefix of affine maps, each later one after the earlier
+            cl = (c[:, :-k, None] @ A[:, k:])[..., 0, :] + c[:, k:]
+            A, c = torch.cat([A[:, :k], A[:, :-k] @ A[:, k:]], 1), torch.cat([c[:, :k], cl], 1)
+            k *= 2
+        q0 = torch.softmax(self.start, -1).expand(B, S) if q0 is None else q0
+        beta = (q0[:, None, None] @ A)[..., 0, :] + c  # (B, T, S)
+        q = (beta[:, -1:, None] @ Tm[:, -1:])[:, 0, 0]
+        e = self.emit(z).view(B, T, S, self.out)
+        lb = beta.clamp_min(1e-12).log()[..., None]
+        if self.bits:  # log p - log (1 - p), p = sum_s beta_s sigmoid(e_s)
+            o = torch.logsumexp(lb + F.logsigmoid(e), 2) - torch.logsumexp(lb + F.logsigmoid(-e), 2)
+        else:
+            o = torch.logsumexp(lb + F.log_softmax(e, -1), 2)
+        return o, q
 
 
 def params(m):

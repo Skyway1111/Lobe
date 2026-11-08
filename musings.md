@@ -118,9 +118,11 @@ What the round points to next:
   16: 1.723/1.531): a way to have both, more windows without shorter ones, is untried.
 - The collision noise (surprise 12): pairs sharing one or two addresses hold 40% of a write's
   overlap mass at chance compatibility. The read gated across the four memories, whose random
-  collisions are independent where their true similarity is shared, takes 0.003 of it (log 28).
-  A gate within a memory by its addresses' corroboration would take none (log 35): low
-  corroboration marks a neutral read, not a harmful one.
+  collisions are mostly unshared (another memory shares one 20-25% of the time, 3.6-3.8 times
+  chance, log 43) where their true similarity is shared, takes 0.003 of it (log 28). A gate within
+  a memory by its addresses' corroboration would take none (log 35): low corroboration marks a
+  neutral read, not a harmful one. Organizing the collisions does not pay either: a pair code
+  raises the compatible share and reads worse (log 44).
 - Retention is a serving budget (log 27): splitting the units at serving time multiplies how long
   a passage holds, untrained, at a small cost to ordinary text past 16 times the rows.
 - Compute by token (log 20): a learned router beats narrowing the slow code two to one, but the
@@ -452,3 +454,35 @@ before it was built, against the candidate (1.718/1.524, seed 0; at d 512 1.553/
    layer-3 memory is worth 25% more and the gain lies past the window's first bytes, so it is the
    in-context part. Kept for text from 0.9M. Prior: the parts compose too little; in-layer
    composition is worth more as the model grows.
+43. A third outside review's seven proposals, each probed on the sequential candidate (design.md
+   sections 5, 6 and 8). Its two measurements reproduce: a linear bridge from the true values to
+   their own addresses recovers 30-32% and 44-46% of the eight (layers 2, 3), and collisions are
+   correlated across memories (squared overlaps 0.141 and 0.177 on incompatible pairs past 64, a
+   collision in one making one in another 3.8 and 3.6 times as likely), so "independent" was
+   wrong, though another memory shares one only 20-25% of the time.
+44. Composition inside the layer, null or worse on three seeds each. The latch before the memories
+   moves 36-42% of their addresses and changes neither their worth nor the compatible share. Values
+   tied to the keys' latent cost 0.002-0.006/0.005-0.009: a read sums eight stored latents and the
+   sum names 6-9% of the next addresses, so there was no second read to build. Addresses as pairs
+   of 4 of 45 primitives raise the compatible share (0.282 against 0.257) and read 0.005-0.007
+   worse with the memories worth the same and ten rows no better than six: organizing the
+   collisions is not the memory's value. Prior: the memory's interface is not its limit at this
+   size.
+45. Operations on memory and state that the controller cannot hold still or find. Frames turning
+   the stored values (exact, lazy) spin: 202 rad over 256 bytes in layer 3, whose memory then
+   reads nothing, and 2.8 rad at 1/64 the rate; text has no frame to track. A PSL(2, F_29)
+   register chosen by four shears reads chance on every count, its choices at the group's own
+   rates. Both fail where the gradient has no direction: a turn's cost lies in every later read,
+   and a shear moved by one is an unrelated element.
+46. The slow compartment at events, held between them: content beats periodic by 0.040 at equal
+   rates, but any clock costs 0.15 (d 128) and 0.12 (d 512), against a ceiling of 0.016 and 0.046
+   from the step it could save (25% and 49% of it). The loss sits in the later letters of words,
+   where the router kept the compartment.
+47. The likelihood exact, the one kept. The earlier soft registers fed their state's marginal
+   through a nonlinear network, which is not the marginal of the output. A 2-state chain on the
+   output read as a mixture of its states' outputs lifts increment at 32 bits from 0.29 to 0.49
+   started at the query, against 0.37 read at its mean and 0.33 as a mixture without the chain;
+   as a generic head (`chain2b`, restarted where the stream names) 0.35 to 0.45 through
+   `structure`, on 5 seeds of 6, the gain in the query's tail. On text a mixture of two softmaxes
+   beats its mean state but not the slow code it costs. Prior: exact likelihoods over small
+   discrete states pay where the output is a function of a latent the stream drifts on.
