@@ -361,7 +361,24 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   the 1,024 x 128 and 2,048 x 16 memories (the path is live: int4 costs 0.006, zeroing the writes
   0.283). In int8 with a 16-bit scale, 2,048 x 16 holds 37 KB a layer against today's 131 KB in
   fp32. Hypothesis: each write measures its error from the rounded F, so it corrects the last
-  rounding; the check is the read's error against fp32 staying flat along a stream.
+  rounding; the check is the read's error against fp32 staying flat along a stream. Carried
+  between calls in int8 (`int8`, a 16-bit scale a unit's row, each write in fp32), the trained
+  2,048 x 16 model reads the same decoding one byte a call (1.6460 against 1.6461) and in
+  256-byte chunks (1.5313); its state is 80 KiB a stream against 264 KiB, and a byte takes 10%
+  longer (4.25 ms against 3.90 at batch 16) because each call converts the whole bank.
+- Where the gain lives (2,048 x 16 against 256 x 128). Zeroing a layer's read costs layer 2
+  0.211 and layer 3 0.046, against 0.159 and 0.103. Of a write's overlap with past reads, the
+  share whose read was followed by the byte now written (x[s+1] = x[t]) rises from 0.28 to
+  0.46-0.52: the incompatible overlap falls fourfold (0.93 and 1.09 to 0.23 and 0.24), the
+  compatible one by a third. Re-running a chunk with one write's rate at 0, a layer-2 write's net
+  effect on the bytes after it is about the same (+0.114 bits against +0.108) but arrives later,
+  91% of it after its own chunk against 32%: associations the others no longer overwrite serve
+  reads hundreds of bytes on. In both models about half the writes (0.44-0.54) do net harm.
+- Allotting state by layer is flat: layer 2 4,096 x 16 with layer 3 the latch alone, 2,048 x 24
+  with 1,024 x 16, 4,096 x 12 with 1,024 x 16, and the mirror 1,024 x 16 with 2,048 x 24, at
+  equal state and parameters, read 1.740-1.747 and 1.564-1.572 (one seed each), within the even
+  split's seeds; layer 2's associations already outlive its chunk, so more of its state has
+  little to fix.
 - The write rate apart from the erase rate, F += beta (rho * u - F k) k^T with rho in (0, 2) a
   value channel (`wgate`, slow code 416): carried 0.005 better on each seed (1.583-1.589), reset
   unchanged. One ratio a step does nothing (1.753 and 1.590): it saturates near its bound (mean
@@ -659,10 +676,10 @@ stays in the section each item names.
 
 **Next, in order.**
 
-1. Refine the product-keyed memory: its addresses and value width allotted by layer (layer 3's
-   overlap fell least at 512 units and the gain with it); the overlap split into unrelated
-   contexts and those whose values agree; whether a write helps the next matching read.
-2. F kept in int8 with a per-row scale in the decoding path (section 5's precision probe).
+1. The sparse delta kernel on int8 rows: gather, dequantize, write and requantize only the k rows
+   a step touches, with the full-bank copies (stage 3's open item), so int8 state costs no time.
+2. Half the writes do net harm (section 5): whether a write rate can learn which, the check
+   being the counterfactual harm of the writes it suppresses.
 3. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
    share (section 5); consolidation's null (section 6).
 4. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3

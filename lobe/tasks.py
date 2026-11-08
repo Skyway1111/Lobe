@@ -67,6 +67,7 @@ FLAGS = {
     "pk64": {"pk": 64},  # (with f4096)
     "fdv32": {"fast_dv": 32},  # the width of F's values, the latch's kept
     "fdv64": {"fast_dv": 64},
+    "int8": {"state_bits": 8},  # F carried in int8 (serving; train in fp32)
     "fdv16": {"fast_dv": 16},
     "fdv8": {"fast_dv": 8},
     "adamw": {"adamw": True},  # a training option: AdamW on every parameter, not Muon

@@ -52,6 +52,14 @@ class ProductKey(nn.Module):
         return i * self.out_features // self.a.out_features + j, v / (v.norm(dim=-1, keepdim=True) + 1e-6)
 
 
+@torch.no_grad()
+def int8(F_):
+    """F's rows in int8, each with a 16-bit scale (absolute maximum / 127); quantizing with the
+    rounded scale makes a stored F requantize to itself."""
+    scale = (F_.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-7).half()
+    return torch.round(F_ / scale.float()).clamp_(-127, 127).to(torch.int8), scale
+
+
 def dense(idx, v, N):
     return v.new_zeros(*v.shape[:-1], N).scatter_(-1, idx, v)
 
@@ -68,12 +76,13 @@ class Lobe(nn.Module):
     write: the write rate apart from the erase rate, a ratio a value channel, F += beta (rho * u -
     F k) k^T with rho in (0, 2), 1 at the start. pk: the fast code's units addressed as an m x m
     grid (pk m) or m1 x m2 (pk (m1, m2)), `ProductKey`. fast_dv: the width of the values F stores,
-    from their own map, the latch keeping dv."""
+    from their own map, the latch keeping dv. state_bits 8: F carried between calls in int8, a
+    16-bit scale a unit's row (`int8`); each write in fp32."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
                  conv=4, raw=False, latch=False, hash=True, exact=False, bits=32, forget=None,
-                 bregs=0, square=False, write=0, pk=0, fast_dv=None):  # fmt: skip
+                 bregs=0, square=False, write=0, pk=0, fast_dv=None, state_bits=32):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
@@ -97,7 +106,7 @@ class Lobe(nn.Module):
         if pk[0]:
             assert pk[0] * pk[1] == fast_N, "pk addresses an m1 x m2 grid of the fast units"
         self.W_f = (ProductKey(d, *pk) if pk[0] else nn.Linear(d, fast_N)) if fast_N and hash else None
-        self.fast_dv = fast_dv if hash else None
+        self.fast_dv, self.state_bits = (fast_dv if hash else None), state_bits
         fdv = fast_dv or dv
         if latch:  # s_t = (1 - g_t) s_{t-1} + g_t u_t of the first compartment's values, a gate
             # per value, read through its own map; a scalar read gate on it and on the fast read
@@ -163,6 +172,8 @@ class Lobe(nn.Module):
         if self.write:
             uw = uw * (2 * torch.sigmoid(full(self.W_w[mode](x))))
         F0 = st[0] if st else None
+        if isinstance(F0, tuple):  # int8 a unit's row and its scale
+            F0 = F0[0].float() * F0[1].float()
         n0 = st[1] if st else None
         kh = None
         if self.forget:
@@ -194,6 +205,8 @@ class Lobe(nn.Module):
             R, Fm = chunked(key, khat, read, uw, beta, None if F0 is None else F0.transpose(1, 2),
                             self.chunk, st is not None, shifted=mode == "predict")  # fmt: skip
             Fm = None if Fm is None else Fm.transpose(1, 2)
+        if self.state_bits == 8 and st is not None:
+            Fm = int8(Fm)
         new = None if st is None else (Fm, n0, (fi[:, -1:], fv[:, -1:]))
         return R, u, new
 
