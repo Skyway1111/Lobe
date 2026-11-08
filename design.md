@@ -578,34 +578,55 @@ layers in the stack.
 ## 9. Build order
 
 Each stage says what it should show. A miss is a diagnosis: find what falls short and what
-works in its place.
+works in its place. This section is the one home of what is done and what is next; the evidence
+stays in the section each item names.
 
-1. **Structure** (measured, section 8): not a lookup; depth composes in context; beta stays in
+**Next, in order.**
+
+1. The Lobe's learning rate under Muon: 1.2e-2 and 2.4e-2 read alike (section 5).
+2. Separate erase and write gates on F (Gated DeltaNet-2), with Gated DeltaNet becoming Gated
+   DeltaNet-2 beside it: the carried lead is now the Lobe's whole lead (section 5).
+3. A fast code that widens without W_f's parameters, a factored or product key (section 5's
+   trials).
+4. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
+   share (section 5); the identity path's cost and consolidation's null (section 6).
+5. Growth when a code fills (section 10's last item): training that gets cheaper as it goes.
+6. Stage 5's scaling points, every model on Muon.
+
+**Stages.**
+
+1. **Structure**, done (section 8): not a lookup; depth composes in context; beta stays in
    [0, 1]; in-context binding wants writes onto less-used units.
-2. **Two codes** (measured, section 2): 1.901 at half the private state, 1.871 at equal state.
-3. **Speed** (measured, benchmarks.md): the sparse delta kernel steps k columns of F at a time
+2. **Two codes**, done (section 2): 1.901 at half the private state, 1.871 at equal state.
+3. **Speed**, done (benchmarks.md): the sparse delta kernel steps k columns of F at a time
    (0.42 ms a layer, forward and backward, against the chunked solve's 1.76); the slow code kept
    in place by its k-th value, or dense and squared on text. The dense squared text step is
    6.45 ms compiled against the transformer's 7.27, with fewer parameters. Eager steps remain
    7-12% slower at d 512 and 1,024. Event-based counts remove O(B T N_f) scratch, and captured
-   actor steps are 12.5 times faster at the measured batch. Product keys make the slow code 26% faster than the
-   transformer at d 1,024 and cost 0.05 bits at d 128 and 512, so the dense code stays. Next: the
-   full-bank copies (F cloned each call) before N_f grows.
-4. **Bits.** Section 3's front end in bits per byte, with the unit swap.
-5. **Scaling** (two points, section 5, AdamW): the dense squared lead over the conv transformer
-   is 0.026 reset at 827k and 0.037 at 12.6M; over Gated DeltaNet carried, 0.245 and 0.160. With
-   Muon at 827k the windowed lead is gone and the carried one holds (0.246).
-   Next: 0.1M and 100M, with RWKV-7 and Sparse Delta Memory beside them, each tuned at an equal
-   trial count.
-6. **Images.** Two rings per scan, one turned by a column step and one by a row step; CIFAR-10;
-   classes added after training, written by the compartments alone, with old classes measured.
-7. **Agents.** Harder memory tasks; a real-time strategy environment, BroodWarBot's game.
-8. **Exact rings** (measured, section 8): quaternion rings snapped to 2I count and permute
-   exactly at any length. Open: counts mod q outside 2I's orders (2, 3, 5), and nesting.
-9. **Teachers in place of backprop after training.** The slow compartment keeps learning online
-   from a local error (synthetic gradients, the dopamine neurons' role).
+   actor steps are 12.5 times faster at the measured batch. Product keys make the slow code 26%
+   faster than the transformer at d 1,024 and cost 0.05 bits at d 128 and 512, so the dense code
+   stays. Muon's step is one CUDA graph. Open: the full-bank copies (F cloned each call) before
+   N_f grows.
+4. **Bits**, not started: section 3's front end in bits per byte, with the unit swap.
+5. **Scaling**, partial (two points, section 5, AdamW): the dense squared lead over the conv
+   transformer is 0.026 reset at 827k and 0.037 at 12.6M; over Gated DeltaNet carried, 0.245 and
+   0.160. With Muon at 827k the windowed lead is gone and the carried one holds (0.246). Open:
+   0.1M and 100M, with RWKV-7 and Sparse Delta Memory beside them, each tuned at an equal trial
+   count.
+6. **Images**, partial: MNIST as patches (section 5). Open: two rings per scan, one turned by a
+   column step and one by a row step; CIFAR-10; classes added after training, written by the
+   compartments alone, with old classes measured.
+7. **Agents**, partial: CartPole and the water maze (section 5). Open: harder memory tasks; a
+   real-time strategy environment, BroodWarBot's game.
+8. **Exact rings**, done (section 8): quaternion rings snapped to 2I count and permute exactly at
+   any length. Open: counts mod q outside 2I's orders (2, 3, 5), and nesting.
+9. **Teachers in place of backprop after training**, not started: the slow compartment keeps
+   learning online from a local error (synthetic gradients, the dopamine neurons' role). The
+   identity path, measured as a trainer from scratch (section 6), is its candidate error.
 
 ## 10. Open problems
+
+Research questions not yet in section 9's queue.
 
 - Context switches: spliced unrelated text costs the carried memory 0.087 bits against its own
   reset, and resetting the latch and convolution at known boundaries halves it while keeping F;
