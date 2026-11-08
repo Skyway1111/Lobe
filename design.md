@@ -312,8 +312,9 @@ Learning rates, carried for the earlier no-rings layer, reset for the transforme
 | transformer | 2.067 | 1.980 | 1.927 | 1.903 | 1.895 | 1.895 | 1.894 | 1.914 |
 
 The current layer runs at 1.2e-2 (unnormalized and uniform at 8e-3: 1.721, at 1.2e-2: 1.713).
-Untried: its learning rates above 1.2e-2; the convolution wider than 4; weight decay, warmup and
-batch for either model; a fast compartment in more layers of a deeper stack.
+Seed 0 of the dense squared layer, 1.778 reset and 1.617 carried at 1.2e-2: 1.779 and 1.617 at
+1.6e-2; the convolution 8 wide, 1.782 and 1.620. Untried: weight decay, warmup and batch for
+either model; a fast compartment in more layers of a deeper stack.
 
 **Learning after training.** A validation passage, 4 others (1,024 bytes), the passage again, 64
 times, five-seed means: sparse first reading 1.739, repeat carried 1.572, passages between
@@ -394,6 +395,12 @@ the bit front end divides the deep stack's share by the chunk length.
   slow compartments written at beta 1/4, 2.62 against 2.62; both at beta 1, 2.73 (writers on one
   residual stream overshoot by their count). Faster off the start, equal after: no advantage kept
   in these runs. At large N only budgeted approximations of S will be tested (section 2).
+- *Credit without chaining.* Each layer reads a detached stream and learns from the top stream's
+  error alone (`ident`, the identity path of qlabs' Noise, where forward-only credit beats Adam
+  on its 37.7M transformer at under one token a parameter): a broadcast teacher, as the dopamine
+  neurons are. At 4 layers it costs 0.2 bits on both models: the Lobe 2.002 reset and 1.880
+  carried against 1.778 and 1.617, the conv transformer 1.998 against 1.802. Lower layers lose
+  the features the layers above want; the carried memory still gains 0.12.
 
 **Wall per multiply-add.** The sparse kernel (stage 3): a compiled step at d 128 is 6.98 ms
 against the transformer's 7.36, so the Lobe reaches the transformer's final loss in 3.4 times less
@@ -604,4 +611,5 @@ al. 2024, arXiv:2411.12537. Dai et al. 2019, Transformer-XL, arXiv:1901.02860. M
 synthetic gradients, arXiv:1608.05343. Zeng et al. 2019, OWM, Nat. Mach. Intell. 1:364. Mahoney,
 enwik8, mattmahoney.net/dc/textdata. Cabannes et al. 2026, Sparse Delta Memory, arXiv:2607.07386.
 Siems et al. 2025, DeltaProduct, arXiv:2502.10297.
-So et al. 2021, Primer, [arXiv:2109.08668](https://arxiv.org/abs/2109.08668).
+So et al. 2021, Primer, [arXiv:2109.08668](https://arxiv.org/abs/2109.08668). Gülbahar et al. 2026, Noise,
+github.com/qlabs-eng/noise.

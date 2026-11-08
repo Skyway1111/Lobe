@@ -59,6 +59,7 @@ FLAGS = {
     "mean": {"mean": True},
     "forget": {"usage": True, "forget": 0.99},
     "breg16": {"bregs": 16},
+    "ident": {"ident": True},
 }
 FLAGS |= {
     f"n{n}": {"N": n} for n in (128, 160, 192, 224, 320, 384, 448, 512, 576, 1024, 2048, 4096)
