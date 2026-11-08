@@ -58,8 +58,9 @@ convolution:
 - **Rings.** Quaternion rings turn by the input, Q_t = Q_{t-1} exp(W_w x_t), a prefix product
   (`kernels.scan`), read through the rotation they apply. Snapped (straight-through) to the
   nearest of the binary icosahedral group's 120 elements, every product stays in the group, so a
-  count or permutation is exact at any length: 2I holds rotations of order 2, 3 and 5 and the
-  triangle's group S3. The carried quaternion is snapped back to its element at each chunk's
+  count or permutation is exact at any length. The read sees the rotation, so the states are 2I
+  modulo sign, the icosahedral group A5: rotations of order 2, 3 and 5, and the triangle's group
+  S3, which 2I itself (one element of order 2) does not contain. The carried quaternion is snapped back to its element at each chunk's
   end, so float drift (6e-5 after a million steps) never accumulates past a chunk. Boolean
   registers (`bregs`) are the same idea for maps that forget: each step one of keep, flip, clear
   and set, an exact affine scan. Phase rings (one angle a ring, a cumulative sum) remain an option; they
@@ -431,9 +432,10 @@ the bit front end divides the deep stack's share by the chunk length.
   on its 37.7M transformer at under one token a parameter): a broadcast teacher, as the dopamine
   neurons are. At 4 layers it costs 0.2 bits on both models: the Lobe 2.002 reset and 1.880
   carried against 1.778 and 1.617, the conv transformer 1.998 against 1.802; the carried memory
-  still gains 0.12. Hypothesis: lower layers lose the features the layers above want; the check
-  is credit chained through the top two layers only, whose cost should fall to the lower layers'
-  share.
+  still gains 0.12. Why: a lower layer's true credit runs mostly through the layers above it.
+  On the trained text Lobe, the cosine between the top stream's error and the true error at
+  layers 0-2's outputs averages 0.16, 0.25 and 0.44 a byte (Muon; 0.19, 0.28, 0.45 AdamW), so
+  the broadcast points mostly elsewhere, worst at the bottom.
 - *Consolidation.* Every stream's F starts from a shared F_0, learned by backprop and moved each
   step toward the batch's mean final F (Reptile with the delta rule as its inner loop: the fast
   compartments' short-term memory consolidated, forward-only). With F_0's 65k parameters added,
@@ -589,7 +591,7 @@ stays in the section each item names.
 3. A fast code that widens without W_f's parameters, a factored or product key (section 5's
    trials).
 4. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
-   share (section 5); the identity path's cost and consolidation's null (section 6).
+   share (section 5); consolidation's null (section 6).
 5. Growth when a code fills (section 10's last item): training that gets cheaper as it goes.
 6. Stage 5's scaling points, every model on Muon.
 
