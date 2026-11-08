@@ -12,8 +12,15 @@ step with the optimizers, median of seven interleaved rounds of 10:
 |---|---|---|
 | Lobe, 4 layers | 13.13 ms | 7.78 ms |
 | the same without `agree` | 11.82 | 7.37 |
+| the same as a sequential block (`seq`), against the parallel one in the same process | | 7.78 against 7.57 |
 | Lobe, 6 layers (memories in the top two, equal parameters) | 16.53 | 9.09 |
 | conv transformer | 10.34 | 9.07 |
+
+The sequential block costs 2.8% of the graphed step at d 128 and 2.5% at d 512 (57.16 against 55.78
+ms in one process; across processes the d 512 step varies by 8%, so compare within one). Its residual
+add, LayerNorm and the convolution's term as separate kernels cost 6.9% and 3.8%; one compiled
+kernel each way (`layer.mixed`) removes most of it. Median of seven interleaved rounds of 10, the
+step with its optimizers.
 
 Optional text `+lookahead`, five fast steps followed by a half average with the slow weights,
 adds no forward or backward passes. In paired 2,500-step research loops at d 128, both ordinary

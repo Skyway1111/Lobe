@@ -76,6 +76,15 @@ def agree(R, Wm, w, H: int):
     return (R.unflatten(-1, (H, -1)) * (2 * torch.sigmoid(w[0] * cos + w[1]))[..., None]).flatten(-2)
 
 
+@torch.compile(dynamic=False)
+def mixed(h, out, cv, w, b):
+    """The sequential block's stream and the slow code's input, h + out and LN2(h + out) + cv, one
+    kernel each way."""
+    h = h + out
+    x = F.layer_norm(h, h.shape[-1:], w, b)
+    return h, x if cv is None else x + cv
+
+
 class Lobe(nn.Module):
     grown = 0  # splits of every fast unit so far (`split`): a serving-time setting
     """design.md section 1. N, k: the code. fast_N, fast_k: the compartments' own code (section
@@ -95,13 +104,15 @@ class Lobe(nn.Module):
     each its own product key, values (fast_dv / heads wide) and rate. pk_rank: the product keys
     read x through a shared projection of that rank. aregs {p: n}: n affine registers over F_p,
     each step one of the p^2 maps s -> a s + b mod p, a and b each its own softmax's argmax
-    (straight-through, `Affine`), exact at any length."""
+    (straight-through, `Affine`), exact at any length. seq: a sequential block, the slow code
+    reading LN2(h + the memories', latch's, rings' and registers' outputs) + the convolution's
+    term, so it processes what this layer retrieved (needs the fast code apart: fast_N)."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
                  conv=4, raw=False, latch=False, hash=True, exact=False, bits=32, forget=None,
                  bregs=0, square=False, write=0, pk=0, fast_dv=None, state_bits=32, fast_heads=1,
-                 pk_rank=0, aregs=None, agree=False):  # fmt: skip
+                 pk_rank=0, aregs=None, agree=False, seq=False):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
@@ -173,6 +184,10 @@ class Lobe(nn.Module):
                     self.W_om.bias.mul_(0.01)
                 if hash and "recall" in self.modes:
                     self.W_m["recall"].weight.mul_(0.01)
+        self.seq = seq
+        if seq:
+            assert fast_N or not (hash and self.modes), "seq needs the fast code apart (fast_N)"
+            self.ln2 = nn.LayerNorm(d)
 
     def compartment(self, mode, f, q, N, x, st):  # noqa: PLR0913
         """One fast compartment over the sequence: delta_t = beta_t (u_t - F_{t-1} key_t),
@@ -278,21 +293,14 @@ class Lobe(nn.Module):
         B, T, d = h.shape
         lag = max(self.cw - 1, 0)
         xin = torch.cat([x0.new_zeros(B, lag, d) if tail is None else tail, x0], 1)
-        x = x0 if self.conv is None else x0 + self.conv(xin.transpose(1, 2)).transpose(1, 2)
+        cv = None if self.conv is None else self.conv(xin.transpose(1, 2)).transpose(1, 2)
+        x = x0 if cv is None else x0 + cv
         fast_raw = self.W_f is not None or not self.hash  # the slow code stands alone
-        if self.raw and fast_raw:  # rectified, its k largest kept in place: no indices needed
-            a = full(self.W_e(x))
-            if self.k >= self.N:
-                c = relu2(a) if self.square else F.relu(a)
-            else:
-                c = torch.where(a >= kth(a, self.k, self.bits), F.relu(a), 0.0)
-                c = c.square() if self.square else c
-            ci = None
+        if self.seq:  # the slow code runs last, on what this layer's other parts wrote
+            out, ci = 0.0, None
         else:
-            ci = code(self.W_e(x), self.k, not (self.raw and fast_raw), bits=self.bits)
-            c = dense(*ci, self.N)
-            c = c.square() if self.square else c
-        out = self.slow(c)
+            c, ci = self.slow_code(x, fast_raw)
+            out = self.slow(c)
         f = q = Nf = None
         if nm and self.hash and self.grown:  # each unit's child by its splits' planes
             f = self.split(x, *self.W_f.code(x, self.fast_k))
@@ -372,10 +380,26 @@ class Lobe(nn.Module):
             xs = Affine.apply(pi, x.new_zeros(B, n, dtype=torch.long) if a0 is None else a0, p)
             a_last[p] = xs[:, -1].argmax(-1)
             out = out + self.W_ar[str(p)](xs.flatten(2))
+        if self.seq:
+            h, x2 = mixed(h, out, cv, self.ln2.weight, self.ln2.bias)
+            out = self.slow(self.slow_code(x2, fast_raw)[0])
         tail_state = (xin[:, xin.shape[1] - lag :], phi_last, q_last, b_last, a_last)
         if state is None:
             return h + out, None
         return h + out, (*news[:nm], tail_state, *news[nm:])
+
+    def slow_code(self, x, fast_raw):
+        """The slow code of x and, when it is selected by indices, (indices, values) for a fast
+        compartment that shares it."""
+        if self.raw and fast_raw:  # rectified, its k largest kept in place: no indices needed
+            a = full(self.W_e(x))
+            if self.k >= self.N:
+                return (relu2(a) if self.square else F.relu(a)), None
+            c = torch.where(a >= kth(a, self.k, self.bits), F.relu(a), 0.0)
+            return (c.square() if self.square else c), None
+        ci = code(self.W_e(x), self.k, not (self.raw and fast_raw), bits=self.bits)
+        c = dense(*ci, self.N)
+        return (c.square() if self.square else c), ci
 
 
 @torch.autocast("cuda", enabled=False)

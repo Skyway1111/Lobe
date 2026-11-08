@@ -6,12 +6,13 @@ reinforcement-learned game agent and a text generator; scales; generalizes by st
 by lookup; keeps learning after training; and reaches a given quality in less training time than a
 typical transformer at every size of a declared range (section 7). On enwik8's bytes, 2,500 steps,
 the current layer (four product-keyed fast memories a layer in the upper two, their reads gated by
-agreement, a dense squared slow code, Muon) reads 1.718-1.723 bits a byte in independent 256-byte
-windows and 1.523-1.529 with its memory carried at 828k parameters, three seeds. Each baseline is
-at its best measured rate: the transformer given the Lobe's width-4 causal convolution reads
-1.747, RWKV-7 1.802 and 1.706 carried, Gated DeltaNet 1.901 and 1.832. The Lobe leads at 0.1M,
-0.9M and 12.9M parameters, by less as size grows (at 12.9M 1.553 and 1.373 against 1.568, and
-RWKV-7's 1.469 carried), because its lead is a head start that training narrows (section 5).
+agreement, a dense squared slow code that reads what they retrieved, Muon) reads 1.714-1.716 bits a
+byte in independent 256-byte windows and 1.518-1.520 with its memory carried at 829k parameters,
+three seeds. Each baseline is at its best measured rate: the transformer given the Lobe's width-4
+causal convolution reads 1.747, RWKV-7 1.802 and 1.706 carried, Gated DeltaNet 1.901 and 1.832.
+The Lobe leads at 0.1M, 0.9M and 12.9M parameters, by less as size grows (at 12.9M 1.545 and 1.364
+against 1.568, and RWKV-7's 1.469 carried), because its lead is a head start that training narrows:
+at four times the steps it holds 0.009 at 12.9M (1.427 against 1.436, section 5).
 Bits are untested. This document holds the measured layer and what
 training builds in it (section 1), the two codes (section 2), the measurements, and the build order.
 The code: [architecture.md](architecture.md).
@@ -26,7 +27,7 @@ and hDelta neurons add vectors as sinusoids (Lyu 2022; Lu 2022). A Lobe layer is
 learned codes. On the residual stream h (B, T, d), with x = LN(h) plus a causal width-4 depthwise
 convolution:
 
-    c_t = relu(top-k(W_e x_t))                      slow code: N units, k = N/16, unnormalized
+    c_t = relu(top-k(W_e x'_t))                     slow code: N units, k = N/16, unnormalized
     s_t = W_s c_t                                   slow compartment, learned by backprop
     f_t = normalize(top-k(W_f x_t))                 fast code: N_f units, 8 active
     F_t = F_{t-1} + delta_t f_{t-1}^T               the fast compartment, written in context
@@ -34,7 +35,8 @@ convolution:
       r_t = F_t f_t                                 predict: what followed contexts like this one
     l_t = (1 - g_t) l_{t-1} + g_t u_t               the latch, g_t = sigmoid(W_g x_t), a gate a value
     Q_t = Q_{t-1} snap(exp(W_w x_t))                quaternion rings in 2I (counting domains)
-    h <- h + s_t + W_m (o_t r_t) + W_l (o'_t l_t) + W_r rot(Q_t),  (o_t, o'_t) = sigmoid(W_o x_t)
+    m_t = W_m (o_t r_t) + W_l (o'_t l_t) + W_r rot(Q_t),  (o_t, o'_t) = sigmoid(W_o x_t)
+    h <- h + m_t + s_t,  x'_t = LN'(h_t + m_t) + (x_t - LN(h_t))    the slow code after what the layer read
 
 - **Fast compartment.** A write at beta 1 makes the read exact for its key; the key is unit
   length, so the delta rule's write vector is the key itself. Where a sequence binds many items
@@ -65,7 +67,11 @@ convolution:
   gate a value dimension, its own output map and a read gate, as the fast read has; a parallel
   linear scan (`kernels.lscan`). Its time constants start log-uniform over 1 to 256 steps.
 - **Slow compartment.** Unnormalized, so its output carries the code's magnitude: normalized, it
-  read 512 directions of one length, a lookup.
+  read 512 directions of one length, a lookup. It runs last in the layer (`seq`, a sequential
+  block): its code reads the stream with the memories', latch's and rings' outputs added, through
+  its own LayerNorm, plus the convolution's term, so the layer's nonlinearity acts on what the layer
+  retrieved. Read in parallel from x, as before (x'_t = x_t), the top layer's memory reached the
+  logits through a LayerNorm and a linear head only (section 5).
 - **Rings.** Quaternion rings turn by the input, Q_t = Q_{t-1} exp(W_w x_t), a prefix product
   (`kernels.scan`), read through the rotation they apply. Snapped (straight-through) to the
   nearest of the binary icosahedral group's 120 elements, every product stays in the group, so a
@@ -132,7 +138,8 @@ Reproduce the text candidate with
 Seeds 0 to 4 form the paired comparison. Omit `+square+kall` for its baseline. Raw trial results
 and checkpoints are in `data/research-nov7/`. The current text candidate, Muon and the
 product-keyed fast memory (section 5):
-`python -m lobe.tasks text lobe-predict+f1024+pk32+fdv64+fh4+pkr16+fk8+r0+raw+uniform+latch+h2+b16+n500+square+kall+carry+agree --data enwik8 --lr 0.012 --T 1024 --batch 16 --chunks 1`.
+`python -m lobe.tasks text lobe-predict+f1024+pk32+fdv64+fh4+pkr16+fk8+r0+raw+uniform+latch+h2+b16+n500+square+kall+carry+agree+seq --data enwik8 --lr 0.012 --T 1024 --batch 16 --chunks 1`
+(omit `+seq` for the parallel block).
 
 **What training builds.** The earlier layer (one normalized code, usage-divided keys, the fast
 compartment in every layer, 1.768 carried) was taken apart on enwik8's validation. Its fast code
@@ -572,14 +579,18 @@ to 9.6e-2 by doubling; 12.9M: 3e-3, 6e-3, 1.2e-2), each at its best. Reset / car
 | size | Lobe | conv transformer | RWKV-7 | Gated DeltaNet | Sparse Delta Memory |
 |---|---|---|---|---|---|
 | 0.1M (d 40) | 2.045 / 1.827 | 2.163 | 2.155 / 2.109 | 2.228 / 2.170 | 2.230 / 2.188 |
-| 0.9M (d 128) | 1.718-1.723 / 1.523-1.529 (3 seeds) | 1.747 | 1.802 / 1.706 | 1.901 / 1.832 | |
-| 12.9M (d 512) | 1.553 / 1.373 | 1.568 | 1.595 / 1.469 | 1.703 / 1.610 | |
+| 0.9M (d 128) | 1.714-1.716 / 1.518-1.520 (3 seeds) | 1.747 | 1.802 / 1.706 | 1.901 / 1.832 | |
+| 12.9M (d 512) | 1.545 / 1.364 | 1.568 | 1.595 / 1.469 | 1.703 / 1.610 | |
+
+The Lobe at 0.9M and 12.9M is the sequential block (below); at 0.1M the parallel one, which reads
+0.002 better there. The trials after the leads below (memory worth, sizes, rates by part) measured
+the parallel block (1.718-1.723 / 1.523-1.529 and 1.553 / 1.373).
 
 The best rates: at 0.1M 4.8e-2 for the Lobe, the conv transformer (tied at 9.6e-2) and RWKV-7, and
 2.4e-2 for Gated DeltaNet and Sparse Delta Memory; at 0.9M RWKV-7 at 1.2e-2 of 6e-3 to 2.4e-2,
 the others as above; at 12.9M 6e-3 for all but RWKV-7, 3e-3 (its grid's edge). The Lobe leads at
-every size, by less as size grows: reset over the conv transformer 0.118, 0.027 and 0.015;
-carried over RWKV-7, the strongest baseline, 0.282, 0.180 and 0.096. The lead is a head start.
+every size, by less as size grows: reset over the conv transformer 0.118, 0.031 and 0.023;
+carried over RWKV-7, the strongest baseline, 0.282, 0.186 and 0.105. The lead is a head start.
 Along the curves the carried lead over RWKV-7 is 0.36-0.53 at steps 100-250 at every size and
 shrinks through training, faster the larger the model (12.9M: 0.531 at step 100, 0.208 at 1,000,
 0.096 at 2,500; 0.1M: 0.448, 0.379, 0.282). None of the Lobe's fixed sizes explains it at 12.9M
@@ -597,13 +608,60 @@ curves within 0.004 at every evaluation: the loss is flat in these rates within 
 either way, as in the global rate (3e-3: 1.555/1.375). The AdamW-trained write rates and read
 gates do change their outputs 1.3-2.5 times as much at d 512; halving their rate and the head's
 reads 1.552/1.372. Newton-Schulz's output spreads alike at both widths (largest singular value
-1.28-1.53 times the median). So the Lobe reaches a quality sooner, which is section 7's bar, and
-whether its lead survives more steps per parameter is open: the check is the 12.9M pair trained
-four times longer. Sparse Delta Memory, run here as an exact dense solve over its N = (d/4)^2
+1.28-1.53 times the median). So the Lobe reaches a quality sooner, which is section 7's bar; at
+more steps per parameter the lead narrows (below). Sparse Delta Memory, run here as an exact dense solve over its N = (d/4)^2
 slots, reads like Gated DeltaNet, whose mixer it is, at 0.1M. At 0.9M that solve costs 383 ms a
 step (16 minutes a run), and at 12.9M it is out of reach; its sparse solve is this repository's
 kernel with decay on the written slots added. The 100M point is not run yet. Importance-sampled
 weight gradients cost 0.054-0.059 at 12.9M (section 6).
+
+**More steps.** 10,000 steps, the rates above, one seed (RWKV-7 at 12.9M not run: 229 ms a step):
+
+| size | Lobe, parallel | Lobe, sequential | conv transformer | RWKV-7 |
+|---|---|---|---|---|
+| 0.1M | 1.984 / 1.771 | | 2.075 | |
+| 0.9M | 1.628 / 1.438 | 1.621 / 1.432 | 1.645 | 1.673 / 1.560 |
+| 12.9M | 1.437 / 1.262 | 1.427 / 1.253 | 1.436 | |
+
+The Lobe gains least from the extra steps (0.9M: 0.090 reset against the conv transformer's 0.102
+and RWKV-7's 0.129; 0.1M: 0.061 against 0.088). Reset over the conv transformer the parallel lead
+goes 0.029 to 0.017 at 0.9M, 0.118 to 0.091 at 0.1M and 0.015 to -0.001 at 12.9M; carried over
+RWKV-7 at 0.9M 0.182 to 0.122. By position in the 256-byte windows (conv transformer less Lobe) the
+erosion is the same with size as with steps, about 0.012 at every position past 8: at 0.9M, 2,500
+steps, -0.020 / +0.014 / +0.020 / +0.028 / +0.041 at positions 0-8 / 8-32 / 32-64 / 64-128 /
+128-256; at 10,000 steps -0.040 / +0.003 / +0.009 / +0.017 / +0.026; at 12.9M, 2,500 steps -0.029
+/ +0.003 / +0.008 / +0.016 / +0.021. The deficit in a window's first 8 bytes is mostly the
+training windows' (1,024-byte windows put 0.8% of the Lobe's tokens there, the transformer's 256
+put 3.1%) and is 0.001 of the mean: a content-selected local mixer for it (16 bytes, 4 heads, equal
+parameters) read 1.729/1.532, the 16-wide convolution it needs alone 1.726/1.530.
+
+**The sequential block** (`seq`, section 1): the slow code after the memories, latch and rings,
+reading LN'(h + their outputs) plus the convolution's term, where the parallel block's read x. The
+layer was the one parallel block among its comparators (transformer, RWKV-7 and Gated DeltaNet
+all mix, then run their MLP), so the slow code never processed what its own layer retrieved, and
+layer 3's read reached the logits through a LayerNorm and a linear head only. 2d parameters a
+layer, no multiply-adds; 2.8% of the step at d 128 and 2.5% at d 512 (benchmarks.md). Against the
+parallel block, one seed unless stated:
+
+| | parallel | sequential |
+|---|---|---|
+| 0.1M | 2.045 / 1.827 | 2.047 / 1.829 |
+| 0.9M, seeds 0-2 | 1.718/1.524, 1.718/1.523, 1.723/1.529 | 1.714/1.518, 1.714/1.519, 1.716/1.520 |
+| 0.9M, 10,000 steps | 1.628 / 1.438 | 1.621 / 1.432 |
+| 12.9M | 1.553 / 1.373 | 1.545 / 1.364 |
+| 12.9M, 10,000 steps | 1.437 / 1.262 | 1.427 / 1.253 |
+
+Every 0.9M seed improves (0.005 reset and 0.006 carried on average, about 0.002 of it spent by the
+step's 2.8% at equal time), and the gain grows with size and with steps, where the head start
+erodes. Why, at 12.9M: layer 3's memory is worth more (every read zeroed: 0.029/0.058 against
+0.023/0.047), layer 2's about the same (0.059/0.125 against 0.062/0.132), and the gain lies past a
+window's first 8 bytes (parallel less sequential by position: -0.003, +0.007, +0.009, +0.009,
++0.009): the layer's nonlinearity now acts on what its memory retrieved. Memories in layers 1-3
+stay neutral under it (0.9M 1.719/1.522; 12.9M 1.546/1.362, an earlier form of the block). The d 64
+domains do not gain: MNIST with four product-keyed memories of 256 x 8 reads 0.9860-0.9881
+against 0.9865-0.9879 (paired seeds 0-2), the maze 7.92-10.29 goals against 9.09-11.33, worse on
+two seeds of three; like the 0.1M text model, too small for what the block adds. Kept for text
+from 0.9M; the domains keep the parallel block.
 
 **Trials.** Section 1's table holds the current layer's. On the earlier two-code layer at 2e-3
 (1.901 carried), choices the current layer keeps: no phase rings 1.829 (rings 4 of 16: 1.846);
@@ -1073,10 +1131,11 @@ stays in the section each item names.
 
 **Next, in order.**
 
-1. The head start at more steps: the 12.9M Lobe and RWKV-7 trained four times longer, which
-   decides whether the lead survives more steps per parameter or closes (section 5). RWKV-7's
-   plain-torch solver takes 229 ms a step there (38 minutes for 10,000 steps), so its chunked
-   solve as a kernel comes first.
+1. The head start at more steps, partly measured (section 5): at four times the steps the
+   parallel block's reset lead closes at 12.9M (1.437 against the conv transformer's 1.436) and
+   the sequential block's holds 0.009. Open: RWKV-7 at 12.9M, whose plain-torch solver takes 229
+   ms a step there (38 minutes for 10,000 steps), so its chunked solve as a kernel comes first;
+   and whether the lead narrows on past four times.
 2. The 100M point, its projection stated before it starts (deferred).
 3. The dense key's 0.032 outside the memory: the stream gradient's norm and its cosine with the
    slow path's, dense against sparse (section 5).
@@ -1100,8 +1159,9 @@ stays in the section each item names.
    step is one CUDA graph, and runs repeat to the bit.
 4. **Bits**, not started: section 3's front end in bits per byte, with the unit swap.
 5. **Scaling**, partial (three points, section 5): the lead over the conv transformer is 0.118,
-   0.027 and 0.015 reset at 0.1M, 0.9M and 12.9M, over RWKV-7 0.282, 0.180 and 0.096 carried, a
-   head start that training narrows. Open: 100M, and the lead at more steps.
+   0.031 and 0.023 reset at 0.1M, 0.9M and 12.9M, over RWKV-7 0.282, 0.186 and 0.105 carried, a
+   head start that training narrows (12.9M at four times the steps: 0.009). The sequential block
+   is the first change whose gain grows with size and steps. Open: 100M, RWKV-7 at more steps.
 6. **Images**, partial: MNIST as patches (section 5). Open: two rings per scan, one turned by a
    column step and one by a row step; CIFAR-10; classes added after training, written by the
    compartments alone, with old classes measured.

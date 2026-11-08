@@ -16,6 +16,7 @@ behind them were flat (write gates, NorMuon, consolidation, Gated DeltaNet-2's g
 | an explicit latch | 0.04 | one fast unit carried 96% of the code's energy, a latch built from the memory |
 | Muon | 0.028 | AdamW left the expansions at stable rank 6-10 along the token-shared mean |
 | 2,048 product-keyed units x 16 values | 0.027 | 72% of the keys' overlap with past reads was harmful |
+| the slow code after the memories (sequential block) | 0.006 at 0.9M, 0.009 at 12.9M | the lead eroded in context with size and steps, and the top memory's read reached the logits linearly |
 
 So the next levers are the degenerate statistics visible now.
 
@@ -75,6 +76,9 @@ So the next levers are the degenerate statistics visible now.
     0.51-0.55. Both help on average and harm half the time (logs 35, 37).
 20. Fixed-width parts of the layer take half or twice the relative update at d 512 that they took at
     d 128, and the loss does not notice (log 30).
+21. The layer was a parallel block: its slow code never saw what its own memory retrieved, and the
+    top memory reached the logits through a linear head. Run in sequence, the gain grows with size
+    and with steps, the first change that does (log 42).
 
 ## A training step
 
@@ -438,3 +442,13 @@ before it was built, against the candidate (1.718/1.524, seed 0; at d 512 1.553/
    part. Joint interpolation improves the earlier model. Transplanting one later layer makes it
    worse, and extrapolating previous motion fails. The reference exposes joint adaptation that
    per-map constraints could prevent. Identifying the useful joint direction remains open.
+42. The head start at more steps, and a block that fights it. At four times the steps the Lobe gains
+   least of the three (0.9M reset: 0.090 against the conv transformer's 0.102 and RWKV-7's 0.129),
+   and at 12.9M the parallel block's reset lead closes (1.437 against 1.436). The erosion is about
+   0.012 at every position past a window's eighth byte, alike with size and with steps. The slow
+   code run after the memories, latch and rings (`seq`) gains 0.005/0.006 at 0.9M on every seed,
+   0.007/0.006 there at 10,000 steps, 0.008/0.009 at 12.9M and 0.010/0.009 at 12.9M and 10,000
+   steps (0.002 worse at 0.1M; neutral on MNIST and worse on two maze seeds of three at d 64). Its
+   layer-3 memory is worth 25% more and the gain lies past the window's first bytes, so it is the
+   in-context part. Kept for text from 0.9M. Prior: the parts compose too little; in-layer
+   composition is worth more as the model grows.

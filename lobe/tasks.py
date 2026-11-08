@@ -79,6 +79,7 @@ FLAGS = {
     "adamw": {"opt": "adamw"},
     "lookahead": {"lookahead": True},  # text: average five fast steps with their starting weights
     "agree": {"agree": True},
+    "seq": {"seq": True},  # the slow code after the memories and latch: a sequential block
 }
 FLAGS |= {
     f"n{n}": {"N": n} for n in range(64, 8193, 4)
