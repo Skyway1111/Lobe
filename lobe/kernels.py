@@ -504,6 +504,7 @@ def counts(ki, kv, N, decay, initial=None):
 
 
 CHUNK = 16  # steps solved at once; the sequential kernels walk T / CHUNK chunks
+WARPS = (4, 4)  # the forward and backward walks
 
 
 @triton.jit
@@ -560,24 +561,55 @@ def _chunk_in(U, BETA, MINV, P, b, c, n, T, D, e, C: tl.constexpr):
 
 
 @triton.jit
-def _chunk_prep(KI, KV, KH, RI, RV, BETA, MINV, P, T, n, K: tl.constexpr, C: tl.constexpr,
-                SHIFT: tl.constexpr, SAME: tl.constexpr):  # fmt: skip
+def _ranks(RANK, b, c, T, K: tl.constexpr, C: tl.constexpr, BK: tl.constexpr):
+    """Chunk c's slot ranks (C, BK), -1 where masked (never a round)."""
+    t = c * C + tl.arange(0, C)[:, None]
+    sl = tl.arange(0, BK)[None, :]
+    return tl.load(RANK + (b * T + t) * K + sl, mask=(t < T) & (sl < K), other=-1)
+
+
+@triton.jit
+def _chunk_prep(KI, KV, KH, RI, RV, BETA, MINV, P, KRANK, RRANK, ROUNDS, T, n, K: tl.constexpr,
+                C: tl.constexpr, BK: tl.constexpr, SHIFT: tl.constexpr, SAME: tl.constexpr):  # fmt: skip
     """One chunk a program: A_tj = k_t . h_j (j < t) and P_tj = q_t . h_j (j <= t) from the
-    slots' index matches, and M^-1 = (I + diag(beta) A)^-1 by forward substitution."""
+    slots' index matches, and M^-1 = (I + diag(beta) A)^-1 by forward substitution. KRANK, RRANK:
+    each key and read slot's count of earlier steps in its chunk on the same unit with a nonzero
+    value, from the same matches (a unit is in a code at most once; with SHIFT step j's key is read
+    j - 1's, and a read's count includes the first key); ROUNDS (B, n, 2) the chunk's largest of
+    each plus one. The walks add a chunk's writes
+    in that many rounds, each row at most once a round with a nonzero share and in step order, so
+    repeats of a call match bit for bit."""
     b, c = tl.program_id(0).to(tl.int64), tl.program_id(1)
     tt = tl.arange(0, C)
     t = c * C + tt
     mt = t < T
+    lower = tt[None, :] < tt[:, None]
     A, Pm = tl.zeros((C, C), tl.float32), tl.zeros((C, C), tl.float32)
+    sl = tl.arange(0, BK)[None, :]
+    rk, rr = tl.zeros((C, BK), tl.int32), tl.zeros((C, BK), tl.int32)
     for a in range(K):
         ki, kv, _, ri, rv = _slot(KI, KV, KH, RI, RV, b, t, mt, a, T, K, SHIFT, SAME)
         tk, tr = tl.zeros((C, C), tl.float32), tl.zeros((C, C), tl.float32)
+        cr = tl.zeros((C, C), tl.float32)
         for s in tl.static_range(K):  # h_j at slot a's key and read units
-            kj, _, hj, _, _ = _slot(KI, KV, KH, RI, RV, b, t, mt, s, T, K, SHIFT, SAME)
+            kj, _, hj, rj, rvj = _slot(KI, KV, KH, RI, RV, b, t, mt, s, T, K, SHIFT, SAME)
             tk += tl.where(ki[:, None] == kj[None, :], hj[None, :], 0.0)
             tr += tl.where(ri[:, None] == kj[None, :], hj[None, :], 0.0)
+            if not SHIFT:
+                cr += tl.where(ri[:, None] == rj[None, :], rvj[None, :], 0.0)
         A += kv[:, None] * tk
         Pm += rv[:, None] * tr
+        nk = tl.sum((lower & (tk != 0)).to(tl.int32), 1)
+        if SHIFT:  # read j - 1 is key j; key 0 counts as a read before the chunk's first
+            nr = tl.sum(((tt[None, :] <= tt[:, None]) & (tr != 0)).to(tl.int32), 1)
+        else:
+            nr = tl.sum((lower & (cr != 0)).to(tl.int32), 1)
+        rk, rr = tl.where(sl == a, nk[:, None], rk), tl.where(sl == a, nr[:, None], rr)
+    out, mo = (b * T + t[:, None]) * K + sl, mt[:, None] & (sl < K)
+    tl.store(KRANK + out, rk, mask=mo)
+    tl.store(RRANK + out, rr, mask=mo)
+    tl.store(ROUNDS + (b * n + c) * 2, tl.max(tl.max(tl.where(mo, rk, 0), 1), 0) + 1)
+    tl.store(ROUNDS + (b * n + c) * 2 + 1, tl.max(tl.max(tl.where(mo, rr, 0), 1), 0) + 1)
     L = tl.where(tt[None, :] < tt[:, None], tl.load(BETA + b * T + t, mask=mt, other=0.0)[:, None] * A, 0.0)
     Mi = (tt[:, None] == tt[None, :]).to(tl.float32)
     for s in tl.static_range(1, C):
@@ -589,13 +621,13 @@ def _chunk_prep(KI, KV, KH, RI, RV, BETA, MINV, P, T, n, K: tl.constexpr, C: tl.
 
 
 @triton.jit
-def _chunk_fwd(KI, KV, KH, RI, RV, U, BETA, MINV, P, S, SC, R, DELTA, T, N, D, n,
+def _chunk_fwd(KI, KV, KH, RI, RV, U, BETA, MINV, P, KRANK, ROUNDS, S, SC, R, DELTA, T, N, D, n,
                K: tl.constexpr, C: tl.constexpr, BK: tl.constexpr, BD: tl.constexpr,
                SHIFT: tl.constexpr, SAME: tl.constexpr, INT8: tl.constexpr):  # fmt: skip
     """One sequence's chunks in order, F (S, (B, N, D)) updated in place: a chunk gathers the rows
     its keys and reads select as they were at its start, solves its C steps at once
-    (delta = M^-1 diag(beta) (u - K F)), reads Y + P delta, then adds each step's write; the next
-    chunk's inputs load meanwhile. INT8: S int8 rows and SC their 16-bit scales, each written row
+    (delta = M^-1 diag(beta) (u - K F)), reads Y + P delta, then adds each step's write in its
+    rank's round (`_chunk_prep`); the next chunk's inputs load meanwhile. INT8: S int8 rows and SC their 16-bit scales, each written row
     requantized once with every step's share (a row repeated in a chunk is computed alike)."""
     b, pd = tl.program_id(0).to(tl.int64), tl.program_id(1)
     e = pd * BD + tl.arange(0, BD)
@@ -603,7 +635,9 @@ def _chunk_fwd(KI, KV, KH, RI, RV, U, BETA, MINV, P, S, SC, R, DELTA, T, N, D, n
     tt = tl.arange(0, C)
     ki, kv, kh, ri, rv, m = _keys(KI, KV, KH, RI, RV, b, 0, T, K, C, BK, SHIFT, SAME)
     u, beta, Mi, Pm = _chunk_in(U, BETA, MINV, P, b, 0, n, T, D, e, C)
-    for c in range(n):
+    rank = _ranks(KRANK, b, 0, T, K, C, BK)
+    for c in range(n):  # (a round count carried from the step before miscompiles as a loop bound)
+        rounds = tl.load(ROUNDS + (b * n + c) * 2)
         t = c * C + tt
         m2 = (t < T)[:, None] & me[None, :]
         m3 = m[:, :, None] & me[None, None, :]
@@ -613,6 +647,7 @@ def _chunk_fwd(KI, KV, KH, RI, RV, U, BETA, MINV, P, S, SC, R, DELTA, T, N, D, n
         cn = tl.minimum(c + 1, n - 1)
         ki_n, kv_n, kh_n, ri_n, rv_n, m_n = _keys(KI, KV, KH, RI, RV, b, cn, T, K, C, BK, SHIFT, SAME)
         u_n, beta_n, Mi_n, Pm_n = _chunk_in(U, BETA, MINV, P, b, cn, n, T, D, e, C)
+        rank_n = _ranks(KRANK, b, cn, T, K, C, BK)
         if INT8:
             sk = sk.to(tl.float32) * tl.load(SC + b * N + ki, mask=m, other=0).to(tl.float32)[:, :, None]
             sr = sr.to(tl.float32) * tl.load(SC + b * N + ri, mask=m, other=0).to(tl.float32)[:, :, None]
@@ -632,22 +667,28 @@ def _chunk_fwd(KI, KV, KH, RI, RV, U, BETA, MINV, P, S, SC, R, DELTA, T, N, D, n
             tl.debug_barrier()  # every gather done before any row is written
             tl.store(S + pk, tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8), mask=m3)
             tl.store(SC + b * N + ki, sc, mask=m)
+            tl.debug_barrier()
         else:
             tl.debug_barrier()
-            tl.atomic_add(S + pk, kh[:, :, None] * delta[:, None, :], mask=m3, sem="relaxed")
-        tl.debug_barrier()
+            for r in range(rounds):
+                tl.atomic_add(S + pk, kh[:, :, None] * delta[:, None, :], mask=m3 & (rank == r)[:, :, None],
+                              sem="relaxed")  # fmt: skip
+                tl.debug_barrier()
         ki, kv, kh, ri, rv, m = ki_n, kv_n, kh_n, ri_n, rv_n, m_n
         u, beta, Mi, Pm = u_n, beta_n, Mi_n, Pm_n
+        rank = rank_n
 
 
 @triton.jit
-def _chunk_bwd(KI, KV, KH, RI, RV, U, BETA, MINV, P, S, G, DR, DELTA, W, DKV, DKH, DRV, DB, T, N, D, n,
+def _chunk_bwd(KI, KV, KH, RI, RV, U, BETA, MINV, P, KRANK, RRANK, ROUNDS, S, G, DR, DELTA, W, DKV, DKH,
+               DRV, DB, T, N, D, n,
                K: tl.constexpr, C: tl.constexpr, BK: tl.constexpr, BD: tl.constexpr,
                SHIFT: tl.constexpr, SAME: tl.constexpr):  # fmt: skip
     """The chunks in reverse, F (S, from F_T) walked back a chunk at a time and G = dL/dF carried:
     dL/dF at a chunk's end gives dL/d delta (through the write and the reads), W = M^-T dL/d delta,
     and G at its start. Per value block: the gradients through the gathers and the write (DKV,
-    DRV, DKH) and through diag(beta) (DB); _chunk_post adds those through A and P."""
+    DRV, DKH) and through diag(beta) (DB); _chunk_post adds those through A and P. Every add in
+    its rank's round, as the forward's; the walk back shares G's rounds."""
     b, pd = tl.program_id(0).to(tl.int64), tl.program_id(1)
     B = tl.num_programs(0)
     e = pd * BD + tl.arange(0, BD)
@@ -660,11 +701,16 @@ def _chunk_bwd(KI, KV, KH, RI, RV, U, BETA, MINV, P, S, G, DR, DELTA, W, DKV, DK
     trow = (b * T + c * C + tt)[:, None] * D + e[None, :]
     m2 = (c * C + tt < T)[:, None] & me[None, :]
     delta, u = tl.load(DELTA + trow, mask=m2, other=0.0), tl.load(U + trow, mask=m2, other=0.0)
-    tl.atomic_add(S + (b * N + ki[:, :, None]) * D + e[None, None, :], -kh[:, :, None] * delta[:, None, :],
-                  mask=m[:, :, None] & me[None, None, :], sem="relaxed")  # fmt: skip
-    tl.debug_barrier()
+    krank, rrank = _ranks(KRANK, b, c, T, K, C, BK), _ranks(RRANK, b, c, T, K, C, BK)
+    for r in range(tl.load(ROUNDS + (b * n + c) * 2)):
+        tl.atomic_add(S + (b * N + ki[:, :, None]) * D + e[None, None, :], -kh[:, :, None] * delta[:, None, :],
+                      mask=m[:, :, None] & me[None, None, :] & (krank == r)[:, :, None], sem="relaxed")  # fmt: skip
+        tl.debug_barrier()
     for s in range(n):
         c = n - 1 - s
+        cn = tl.maximum(c - 1, 0)
+        rk, rr = tl.load(ROUNDS + (b * n + c) * 2), tl.load(ROUNDS + (b * n + c) * 2 + 1)
+        rk_n = tl.load(ROUNDS + (b * n + cn) * 2)
         t = c * C + tt
         m2 = (t < T)[:, None] & me[None, :]
         m3 = m[:, :, None] & me[None, None, :]
@@ -673,12 +719,12 @@ def _chunk_bwd(KI, KV, KH, RI, RV, U, BETA, MINV, P, S, G, DR, DELTA, W, DKV, DK
         gk = tl.load(G + pk, mask=m3, other=0.0, cache_modifier=".cg")
         sk = tl.load(S + pk, mask=m3, other=0.0, cache_modifier=".cg")
         sr = tl.load(S + pr, mask=m3, other=0.0, cache_modifier=".cg")
-        cn = tl.maximum(c - 1, 0)
         ki_n, kv_n, kh_n, ri_n, rv_n, m_n = _keys(KI, KV, KH, RI, RV, b, cn, T, K, C, BK, SHIFT, SAME)
         dr_n, beta_n, Mi_n, Pm_n = _chunk_in(DR, BETA, MINV, P, b, cn, n, T, D, e, C)
         trn = (b * T + cn * C + tt)[:, None] * D + e[None, :]
         m2n = (cn * C + tt < T)[:, None] & me[None, :]
         delta_n, u_n = tl.load(DELTA + trn, mask=m2n, other=0.0), tl.load(U + trn, mask=m2n, other=0.0)
+        krank_n, rrank_n = _ranks(KRANK, b, cn, T, K, C, BK), _ranks(RRANK, b, cn, T, K, C, BK)
         dd = tl.dot(tl.trans(Pm), dr, input_precision="ieee") + tl.sum(kh[:, :, None] * gk, 1)
         w = tl.dot(tl.trans(Mi), dd, input_precision="ieee")
         tl.store(W + (b * T + t)[:, None] * D + e[None, :], w, mask=m2)
@@ -688,16 +734,27 @@ def _chunk_bwd(KI, KV, KH, RI, RV, U, BETA, MINV, P, S, G, DR, DELTA, W, DKV, DK
         tl.store(DRV + xrow, tl.sum(dr[:, None, :] * sr, 2), mask=m)
         tl.store(DKH + xrow, tl.sum(gk * delta[:, None, :], 2), mask=m)
         tl.store(DB + (pd * B + b) * T + t, tl.sum(w * (u - tl.sum(kv[:, :, None] * sk, 1)), 1), mask=t < T)
+        if SHIFT:  # read t and key t + 1 share a unit, so their shares to G add as one; key 0 first
+            y = dr + tl.dot((tt[None, :] == tt[:, None] + 1).to(tl.float32), dx, input_precision="ieee")
+            gr, gk, rounds = rv[:, :, None] * y[:, None, :], kv[:, :, None] * dx[:, None, :], rr
+        else:  # keys' rounds, then reads'
+            gr, gk, rounds = rv[:, :, None] * dr[:, None, :], kv[:, :, None] * dx[:, None, :], rk + rr
+        m3n = m_n[:, :, None] & me[None, None, :] & (c > 0)  # the previous chunk's write undone
+        pkn = (b * N + ki_n[:, :, None]) * D + e[None, None, :]
         tl.debug_barrier()  # every gather done before any row is written
-        tl.atomic_add(G + pk, kv[:, :, None] * dx[:, None, :], mask=m3, sem="relaxed")
-        tl.atomic_add(G + pr, rv[:, :, None] * dr[:, None, :], mask=m3, sem="relaxed")
-        if c > 0:  # the previous chunk's write undone
-            tl.atomic_add(S + (b * N + ki_n[:, :, None]) * D + e[None, None, :],
-                          -kh_n[:, :, None] * delta_n[:, None, :],
-                          mask=m_n[:, :, None] & me[None, None, :], sem="relaxed")  # fmt: skip
-        tl.debug_barrier()
+        for r in range(tl.maximum(rounds, tl.where(c > 0, rk_n, 0))):
+            if SHIFT:
+                tl.atomic_add(G + pk, gk, mask=m3 & ((tt == 0) & (r == 0))[:, None, None], sem="relaxed")
+                tl.atomic_add(G + pr, gr, mask=m3 & (rrank == r)[:, :, None], sem="relaxed")
+            else:
+                tl.atomic_add(G + pk, gk, mask=m3 & (krank == r)[:, :, None], sem="relaxed")
+                tl.atomic_add(G + pr, gr, mask=m3 & (rrank == r - rk)[:, :, None], sem="relaxed")
+            tl.atomic_add(S + pkn, -kh_n[:, :, None] * delta_n[:, None, :], mask=m3n & (krank_n == r)[:, :, None],
+                          sem="relaxed")  # fmt: skip
+            tl.debug_barrier()
         ki, kv, kh, ri, rv, m = ki_n, kv_n, kh_n, ri_n, rv_n, m_n
         dr, beta, Mi, Pm, delta, u = dr_n, beta_n, Mi_n, Pm_n, delta_n, u_n
+        krank, rrank = krank_n, rrank_n
 
 
 @triton.jit
@@ -762,21 +819,23 @@ def _prep(ki, kv, kh, ri, rv, beta, kw):
     n = triton.cdiv(T, CHUNK)
     Mi = beta.new_empty(B, n, CHUNK, CHUNK)
     Pm = torch.empty_like(Mi)
-    _chunk_prep[(B, n)](ki, kv, kh, ri, rv, beta, Mi, Pm, T, n, K=kw["K"], C=CHUNK, SHIFT=kw["SHIFT"],
-                        SAME=kw["SAME"], num_warps=1)  # fmt: skip
-    return Mi, Pm
+    krank, rrank = (ri.new_empty(B, T, kw["K"], dtype=torch.int32) for _ in range(2))
+    rounds = ri.new_empty(B, n, 2, dtype=torch.int32)
+    _chunk_prep[(B, n)](ki, kv, kh, ri, rv, beta, Mi, Pm, krank, rrank, rounds, T, n, K=kw["K"], C=CHUNK,
+                        BK=kw["BK"], SHIFT=kw["SHIFT"], SAME=kw["SAME"], num_warps=1)  # fmt: skip
+    return Mi, Pm, (krank, rrank, rounds)
 
 
 def _fwd(ki, kv, kh, ri, rv, u, beta, S, SC, int8, kw):
     """Runs the chunks over S in place; returns the reads, the deltas, M^-1 and P."""
     B, T, D = u.shape
-    Mi, Pm = _prep(ki, kv, kh, ri, rv, beta, kw)
+    Mi, Pm, ranks = _prep(ki, kv, kh, ri, rv, beta, kw)
     R, delta = torch.empty_like(u), torch.empty_like(u)
     BD = max(16, triton.next_power_of_2(D)) if int8 else max(16, min(32, triton.next_power_of_2(D)))
-    _chunk_fwd[(B, triton.cdiv(D, BD))](ki, kv, kh, ri, rv, u, beta, Mi, Pm, S, SC, R, delta, T,
+    _chunk_fwd[(B, triton.cdiv(D, BD))](ki, kv, kh, ri, rv, u, beta, Mi, Pm, ranks[0], ranks[2], S, SC, R, delta, T,
                                         S.shape[1], D, Mi.shape[1], **kw, BD=BD, INT8=int8,
-                                        num_warps=2)  # fmt: skip
-    return R, delta, Mi, Pm
+                                        num_warps=WARPS[0])  # fmt: skip
+    return R, delta, Mi, Pm, ranks
 
 
 class SparseDelta(torch.autograd.Function):
@@ -795,16 +854,16 @@ class SparseDelta(torch.autograd.Function):
         kh = kv if same else kh.contiguous()
         kw = dict(K=ri.shape[-1], C=CHUNK, BK=triton.next_power_of_2(ri.shape[-1]), SHIFT=shift, SAME=same)
         S = F0 if F0.is_contiguous() and not F0.requires_grad else F0.contiguous().clone()
-        R, delta, Mi, Pm = _fwd(ki, kv, kh, ri, rv, u, beta, S, S, False, kw)
+        R, delta, Mi, Pm, ranks = _fwd(ki, kv, kh, ri, rv, u, beta, S, S, False, kw)
         if S is F0:
             ctx.mark_dirty(F0)
         ctx.kw, ctx.keep = kw, keep
-        ctx.save_for_backward(ki, kv, kh, ri, rv, u, beta, Mi, Pm, S, delta)
+        ctx.save_for_backward(ki, kv, kh, ri, rv, u, beta, Mi, Pm, S, delta, *ranks)
         return R, S
 
     @staticmethod
     def backward(ctx, dR, dF):
-        ki, kv, kh, ri, rv, u, beta, Mi, Pm, S, delta = ctx.saved_tensors
+        ki, kv, kh, ri, rv, u, beta, Mi, Pm, S, delta, krank, rrank, rounds = ctx.saved_tensors
         kw = ctx.kw
         B, T, K = ri.shape
         N, D, n = S.shape[1], u.shape[-1], Mi.shape[1]
@@ -815,8 +874,8 @@ class SparseDelta(torch.autograd.Function):
         W = torch.empty_like(u)
         dkv, dkh, drv = (rv.new_empty(nb, B, T, K) for _ in range(3))
         db = beta.new_empty(nb, B, T)
-        _chunk_bwd[(B, nb)](ki, kv, kh, ri, rv, u, beta, Mi, Pm, S, G, dR.contiguous(), delta, W, dkv,
-                            dkh, drv, db, T, N, D, n, **kw, BD=BD, num_warps=4)  # fmt: skip
+        _chunk_bwd[(B, nb)](ki, kv, kh, ri, rv, u, beta, Mi, Pm, krank, rrank, rounds, S, G, dR.contiguous(),
+                            delta, W, dkv, dkh, drv, db, T, N, D, n, **kw, BD=BD, num_warps=WARPS[1])  # fmt: skip
         okv, orv, ob = torch.empty_like(rv), torch.empty_like(rv), torch.empty_like(beta)
         okh = None if kw["SAME"] else torch.empty_like(rv)
         _chunk_post[(B, n)](ki, kv, kh, ri, rv, beta, dR, delta, W, dkv, dkh, drv, db, okv, okh, orv, ob,

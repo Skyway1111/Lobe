@@ -59,12 +59,22 @@ So the next levers are the degenerate statistics visible now.
     markup and newlines and keeps it inside words: the compartment completes words and is idle at
     their starts, where the byte is unpredictable anyway. The untrained model cannot spare a tenth
     of tokens (0.02 bits by the kindest choice), so a compute policy has to be trained, not found.
+15. A dense key trains sparse. Given all 1,024 addresses, the trained keys concentrate (median
+    participation 21 and 6), and the memory is worth what the sparse one is. Top-k imposes what
+    training builds anyway, and its value is the kernel's cost, not the loss.
+16. A memory grown at serving time keeps its reads at the split (1e-6) and holds a passage 15
+    times longer at 64k bytes with 16 times the rows, untrained. On text the same growth helps a
+    little at 16 times and hurts at 64: addresses trade retention against what neighbouring
+    contexts share.
+17. The lead is a head start. Against RWKV-7 it is 0.36-0.53 bits early in training at every size
+    and narrows through it, fastest at the largest size (log 29).
 
 ## A training step
 
 A step reads 16,384 bytes. The fast memories make about 32k closed-form writes, discarded every 8
-steps; the slow weights take one gradient step and already hold what streams share (consolidation
-gains nothing). The write policy is graded on 256 bytes of outcome while the memory's value lives
+steps; the slow weights take one gradient step. A shared starting F learned for every stream holds
+little the slow weights lack, and what it holds matters only in a stream's first bytes
+(consolidation, log 25). The write policy is graded on 256 bytes of outcome while the memory's value lives
 at 256-2,000 bytes, where overwriting caps it. The step's largest inefficiency is not the slow
 path: the learner that does most of the learning in the forward pass is trained on the wrong
 horizon and writes half the time to no purpose.
@@ -83,23 +93,24 @@ Worked through (the log below has each result and what it changed):
 5. The front end: the width-4 convolution stays essential; key, gated and write-back variants do
    not add.
 6. More active units: 16 for one memory, 8 within several; no stacking.
-7. Memories lower in the stack: worse at this budget. Depth to 6 helps a little, at 19% time
-   graphed.
+7. Memories lower in the stack: worse at this budget. Depth to 6 helps a little, less than the
+   same time spent on steps (log 21).
 
 What the round points to next:
 
 - Speed, closed: the step was bound by launches eagerly and by a 1,024-step sequential kernel;
-  graphed, with the kernel in chunks of 16, it is 21% shorter than the conv transformer's
-  (benchmarks.md), so the reset lead now holds at equal time.
+  graphed, with the kernel in chunks of 16, it is 14% shorter than the conv transformer's
+  (benchmarks.md), so the reset lead now holds at equal time. Deterministic since log 22.
 - Values keep paying about 0.005 a doubling: in int8, eight times today's values is 2.3 times
   today's bytes. A choice of budget, not a lever.
 - Reset trades against carried through window count and length (512 x 32: 1.716/1.541; 1,024 x
   16: 1.723/1.531): a way to have both, more windows without shorter ones, is untried.
 - The collision noise (surprise 12): pairs sharing one or two addresses hold 40% of a write's
-  overlap mass at chance compatibility. Discounting single-address matches at read time needs
-  either the pair space (N^2 rows) or a read nonlinear across the four memories, whose random
-  collisions are independent where their true similarity is shared; neither is cheap, so this
-  stays an observation with the untried idea below.
+  overlap mass at chance compatibility. The read gated across the four memories, whose random
+  collisions are independent where their true similarity is shared, takes 0.003 of it (log 28).
+  A gate within a memory, by how many of a read's addresses agree, is the next form.
+- Retention is a serving budget (log 27): splitting the units at serving time multiplies how long
+  a passage holds, untrained, at a small cost to ordinary text past 16 times the rows.
 - Compute by token (log 20): a learned router beats narrowing the slow code two to one, but the
   slow compartment's share of a step is far below its share of multiply-adds, so it saves 5-17% of
   the step at d 512-1,024 for 0.011-0.028 bits, dearer than depth or more steps. Closed unless a
@@ -107,18 +118,20 @@ What the round points to next:
 
 ## Unlikely, with no reason found that they must fail
 
-- Tried, null: Muon on the byte embedding and head (1.745/1.552 against 1.744/1.552).
-- One memory bank shared by layers 2 and 3: layer 3's read at a step needs layer 2's read at the
-  same step, so a shared bank means interleaving both layers inside the kernel's step loop; not
-  tried, its cost is the reason.
-- int4 state trained for, its bytes spent on twice the addresses int8 allows (int4 cost 0.006
-  untrained).
-- The next byte's embedding written as the value, no value map: untried; the value map already
-  sees the byte through the stream.
-- Tried, refuted: the slow path's error written instead of u (1.747/1.535).
-- A read gated across the memories: each memory's read passed in proportion to the others'
-  agreement, since a one-address collision in one memory is independent of the others while a
-  shared context lights all four. Untried; the four memories' reads are summed linearly today.
+All tried (log 28); one kept.
+
+- Null: Muon on the byte embedding and head (1.745/1.552 against 1.744/1.552).
+- Null: one bank shared by layers 2 and 3 (1.724/1.530). Its layers' writes collide: read with
+  each layer's writes kept to itself, the trained model gains 0.003.
+- Null: int4 at twice the addresses ties int8 at today's (1.5320 against 1.5316) in 11% more
+  bytes. The rounding costs what the addresses gain.
+- Null: the next byte's embedding as the value (1.723/1.532). The byte already explains 69% and
+  50% of the stored values.
+- Refuted: the slow path's error written instead of u (1.747/1.535).
+- Kept: a read gated across the memories (`agree`), 0.001 reset and 0.003 carried at equal
+  training time, all from the per-token gate.
+- Not built: an adaptive count of addresses (top-p of the code's energy). The trained code's
+  energy is near-flat over its 8, so there is nothing to cut (design.md section 5).
 
 ## Log: results and priors, in order
 
@@ -261,3 +274,91 @@ priority, each probed on the trained model before it was built.
    0.004-0.008) or more steps (5% buy about 0.004). Not kept; code removed. Prior: of the seven,
    only this one found a lever at all, and it is the architecture's own compute-quality curve, not
    a free part of it.
+
+Entries 21-29 work through design.md section 9's six items and the unlikely levers. Runs are now
+deterministic (log 22), so a seed repeats to the bit and a paired difference is the change alone.
+
+21. Depth at equal time: six layers at equal parameters read 1.719-1.721/1.522-1.525 on three
+   seeds against 1.723-1.728/1.530-1.535, for an 18.5% longer graphed step (8.77 ms against
+   7.40). Four layers given that time, 2,963 steps, read 1.709-1.714/1.516-1.520: steps beat depth
+   by 0.010 reset and 0.006 carried. The curve still falls 0.018 over its last 500 steps with the
+   rate decayed, so the candidate is step-limited, not capacity-limited. Six layers at full width
+   (1.19M parameters) read 1.682/1.491. Not kept. Prior: price every cost in steps, since 5% of
+   the step buys about 0.004.
+22. Determinism: repeats of a seed differed (carried by 0.003, as seeds do), from three sources.
+   (1) The sparse kernel's fp32 atomic adds: now issued in rank rounds, so each row takes at most
+   one add a round, in step order. (2) CUDA's embedding backward, also atomic: now a one-hot GEMM.
+   (3) Muon's compiled Newton-Schulz, whose kernels depended on which shapes had compiled before:
+   now static. Parameters after 300 steps are bit-identical. The sparse kernels are 14-18%
+   slower alone, but the step is unchanged (7.38 ms). The post kernel is fastest at one warp
+   (0.109 ms at 64 sequences against 0.162 at two and 0.247 at four): its tiles fit one warp, and
+   more warps only add synchronization. At 256 sequences the kernels are throughput-bound (2.08
+   ms). Prior: determinism is free at the candidate's shape.
+23. The carried lead (item 3), with the fast key made dense over its 1,024 addresses: 1.755/1.570
+   against 1.723/1.532. Its memory is worth the same (reads zeroed: 0.133/0.280 against
+   0.134/0.288), and its trained keys concentrate (participation median 21 and 6 of 1,024; the
+   top 8 units hold 0.48 and 0.75 of key energy). The hypothesis that the sparse key is the
+   carried lead is refuted. The lead is the memory's addresses, which training makes sparse
+   either way; top-k makes them cheap. The 0.032 the dense model loses lies outside the memory
+   (not TF32: 1.7549 with it off). Hypothesis: the dense key's gradient reaches the stream from
+   every address, and noisier lower layers cost the rest. The check is the stream gradient's norm
+   and its cosine with the slow path's, dense against sparse.
+24. Muon's minor directions: W_e's cumulative update projected on its input's principal
+   directions. AdamW puts 0.07-0.08 of it on PC1 (the token-shared mean, |cos| 0.94-1.00) and
+   0.58-0.66 on PCs 33-128, at stable rank 9-10. Muon puts 0.013-0.021 on PC1 and 0.78-0.82 on the
+   minor PCs, at stable rank 38-53. Confirmed: AdamW pays the mean direction from the minor ones'
+   share. W_f's update avoids PC1 under both (0.001-0.002, stable rank 10-12): only the
+   expansions' AdamW updates were drawn to the mean.
+25. Consolidation's null, checked: F_0 on the candidate reads 1.722/1.530 against 1.723/1.532 at
+   131k more parameters. Zeroing the trained F_0 costs 0.003 reset and 0.0002 carried, front-loaded
+   (0.0065 in a window's first 16 bytes, 0.0026 past 64). Its read is a tenth of the slow output's
+   size and only 13-22% predictable from it. The hypothesis that the slow weights already hold it
+   is refuted: F_0 holds something else, but too little, and only until a stream's own writes
+   replace it.
+26. Affine registers over F_p (item 4): a one-hot state, each step one of the p^2 maps
+   s -> a s + b chosen by an exact straight-through argmax, run as a prefix product of 0/1
+   matrices. Sixteen over F_7 learn counts mod 7 exactly at lengths 64-1,024 on three seeds, where
+   2I reads 0.16 (it has no element of order 7). They fail mod 5 and S3 (0.20-0.35), which
+   AGL(1, 7) cannot hold: it has no element of order 5, and its quotient by translations is
+   abelian, so S3 does not embed. Eight each over F_3, F_5 and F_7 learn parity, mod 5 and S3 on
+   every seed (AGL(1, 3) is S3) but mod 7 on one of three. Hypothesis: the controller has to find
+   the 8 registers of 24 that can count mod 7. The check is the failed seeds' F_7 states against
+   the count. Exact at any length, as 2I is, for the primes 2I lacks; 2.8 times 2I's step time.
+27. Growth (item 5), every fast unit split by a fixed random plane on the shared rank-16 key
+   projection, children inheriting the parent's row: reads are unchanged at the split (1e-6), and
+   no training is needed. OWM's protected-edit cost as a fill signal (sum_a k_a^2 / n_a against a
+   threshold) fires at every 1,024-byte call until the cap: on text a code is always full.
+   Splitting at once beats splitting call by call. Holding a passage 1k/4k/16k/64k bytes on, it
+   gains 0.441/0.256/0.050/0.009 bits ungrown; split at once to 4x rows, 0.624/0.500/0.199/0.041;
+   16x, 0.727/0.676/0.387/0.140; 64x, 0.783/0.778/0.534/0.281. On enwik8 carried, 16x reads 1.5278
+   against 1.5316 and 64x 1.5341: the gain is early in a stream, the loss late. A context's
+   neighbours fall on other sides of the planes, so what similar contexts shared is split among
+   children. Growth is a serving-time budget, chosen by the task's horizon, not a trigger.
+28. The unlikely levers. (1) One bank shared by layers 2 and 3 (memories of 2,048 x 16 in place of
+   each layer's 1,024 x 16, equal state): 1.724/1.530, null. Read with each layer's writes kept to itself it reads 1.5275 against
+   1.5303: the layers collide in it. (2) int4 at twice the addresses: the fp32-trained 2,048-address
+   model reads 1.5265 in fp32 and int8 and 1.5320 in int4, against today's int8 1.5316, at 82 KB
+   a layer against 74. The rounding costs what the addresses gain; training through the rounding
+   could recover at most 0.0055. (3) The next byte's embedding as the value, no value map:
+   1.723/1.532, null. Each byte's mean value explains 69% and 50% of the stored values (layers 2
+   and 3), so the map already writes the byte and the rest is context. (4) A read gated across the
+   memories (`agree`): each memory's read times 2 sigmoid(w cos + b), with cos taken between its
+   output and the others' summed. At equal training time (2,618 steps against its 2,500) it reads
+   1.718-1.723/1.523-1.529 against 1.719-1.724/1.526-1.530 on three seeds, 0.001 and 0.003 better,
+   for 4.7% of the step (0.35 ms, from 1.26 ms as einsums by one GEMM with W^T W and compilation).
+   Each gate fixed at its mean reads 1.738/1.555: the gain is the per-token agreement, as surprise
+   12 predicted (a one-address collision in one memory is independent of the others). Layer 2's
+   gates spread wide (mean 0.58-0.63, sd 0.33-0.38) and layer 3's amplify (1.27-1.50, sd
+   0.15-0.23). Kept.
+29. The scaling points (item 6), each model on its own recipe and the same learning rates, one
+   seed. The Lobe leads at 0.1M, 0.9M and 12.9M: reset over the conv transformer by 0.118, 0.027
+   and 0.015, carried over RWKV-7 (the strongest baseline from 0.9M) by 0.282, 0.180 and 0.096.
+   The shrinking lead is a head start. Along the curves the carried lead over RWKV-7 is 0.36-0.53
+   at steps 100-250 at every size and shrinks through training, faster the larger the model (12.9M:
+   0.531 at step 100, 0.096 at 2,500). The Lobe's fixed sizes are not why: at 12.9M four times the
+   addresses gain 0.008, four times the values lose 0.019, and rank-64 keys lose 0.005 carried;
+   the memory is worth 0.117/0.248 there against 0.137/0.293 at 0.9M. Importance sampling at 54%
+   of tokens is slower at d 512 (its norms and gathers are full passes over the activations) and
+   costs 0.054-0.059. Prior: the Lobe's parts are worth most where data per parameter is scarce,
+   so section 7's bar (time to a quality) is met at these sizes, and the asymptote is the open
+   question. The next measurement is the 12.9M pair trained four times longer.

@@ -4,16 +4,15 @@ The general learner after Learn2Fly-Connectome's `learn2fly/learning/general.py`
 built from the fly's circuits that reads raw bits; serves an image classifier, a
 reinforcement-learned game agent and a text generator; scales; generalizes by structure rather than
 by lookup; keeps learning after training; and reaches a given quality in less training time than a
-typical transformer at every size of a declared range (section 7). At 827k parameters on bytes, a
-dense squared slow code learns enwik8 to 1.620 bits a byte with memory carried and 1.779 in
-independent 256-byte windows, averaged over five seeds. The sparse rectified slow code at the same
-size reads 1.633 and 1.795. The tuned 859k transformer reads 1.895 in those windows and 1.802-1.809
-given the Lobe's width-4 causal convolution, which is most of the windowed lead. Tuned Gated
-DeltaNet reads 1.928 and 1.865 carried (the carried lead, by hypothesis, is the Lobe's
-sparse-keyed fast memory). At 12.6M parameters, d 512, one seed, the dense squared layer reads
-1.605 reset and 1.445 carried against the conv transformer's 1.642 and Gated DeltaNet's 1.728 and
-1.605. These are AdamW numbers; with Muon on every model (section 5) the Lobe reads 1.751 and
-1.589 at 827k, the conv transformer 1.748, Gated DeltaNet 1.905 and 1.836. Bits are untested. This document holds the measured layer and what
+typical transformer at every size of a declared range (section 7). On enwik8's bytes, 2,500 steps,
+the current layer (four product-keyed fast memories a layer in the upper two, their reads gated by
+agreement, a dense squared slow code, Muon) reads 1.718-1.723 bits a byte in independent 256-byte
+windows and 1.523-1.529 with its memory carried at 828k parameters, three seeds. Each baseline is
+at its best measured rate: the transformer given the Lobe's width-4 causal convolution reads
+1.747, RWKV-7 1.802 and 1.706 carried, Gated DeltaNet 1.901 and 1.832. The Lobe leads at 0.1M,
+0.9M and 12.9M parameters, by less as size grows (at 12.9M 1.553 and 1.373 against 1.568, and
+RWKV-7's 1.469 carried), because its lead is a head start that training narrows (section 5).
+Bits are untested. This document holds the measured layer and what
 training builds in it (section 1), the two codes (section 2), the measurements, and the build order.
 The code: [architecture.md](architecture.md).
 
@@ -56,7 +55,12 @@ convolution:
   narrower map (`fast_dv`, the latch keeping d), 2,048 units 16 values wide hold today's state
   at equal parameters and read 0.027 better carried (section 5). Split into independent memories
   (`fast_heads`, each its own key, values and rate), four of 1,024 x 16 read 0.023 better again
-  at twice the values, about half today's bytes in int8 (section 5).
+  at twice the values, about half today's bytes in int8 (section 5). Each memory's read is gated
+  by its agreement with the others (`agree`): times 2 sigmoid(w cos + b), with cos taken between
+  its output and the others' summed. A collision in one memory is independent of the others, so
+  the gate discounts it (0.003 carried at equal time, section 5). When served, every unit can
+  split in two by fixed random planes on the shared key projection (`grown`). Each child inherits
+  its parent's row, so the read is unchanged at the split and a passage holds longer (section 5).
 - **Latch.** What training built for itself out of the fast compartment (below), given its own
   gate a value dimension, its own output map and a read gate, as the fast read has; a parallel
   linear scan (`kernels.lscan`). Its time constants start log-uniform over 1 to 256 steps.
@@ -70,7 +74,9 @@ convolution:
   S3, which 2I itself (one element of order 2) does not contain. The carried quaternion is snapped back to its element at each chunk's
   end, so float drift (6e-5 after a million steps) never accumulates past a chunk. Boolean
   registers (`bregs`) are the same idea for maps that forget: each step one of keep, flip, clear
-  and set, an exact affine scan. Phase rings (one angle a ring, a cumulative sum) remain an option; they
+  and set, an exact affine scan. Affine registers over F_p (`aregs`) take that to counts modulo
+  any prime: a one-hot state, each step one of the p^2 maps s -> a s + b, exact at any length
+  (section 8). Phase rings (one angle a ring, a cumulative sum) remain an option; they
   drift, and whole-step rounding stops them learning. Rings cost text 0.07-0.1 bits, so text runs
   without them.
 - **Carried state.** F, the last code, the latch, the convolution's last three inputs and the
@@ -126,7 +132,7 @@ Reproduce the text candidate with
 Seeds 0 to 4 form the paired comparison. Omit `+square+kall` for its baseline. Raw trial results
 and checkpoints are in `data/research-nov7/`. The current text candidate, Muon and the
 product-keyed fast memory (section 5):
-`python -m lobe.tasks text lobe-predict+f1024+pk32+fdv64+fh4+pkr16+fk8+r0+raw+uniform+latch+h2+b16+n500+square+kall+carry --data enwik8 --lr 0.012 --T 1024 --batch 16 --chunks 1`.
+`python -m lobe.tasks text lobe-predict+f1024+pk32+fdv64+fh4+pkr16+fk8+r0+raw+uniform+latch+h2+b16+n500+square+kall+carry+agree --data enwik8 --lr 0.012 --T 1024 --batch 16 --chunks 1`.
 
 **What training builds.** The earlier layer (one normalized code, usage-divided keys, the fast
 compartment in every layer, 1.768 carried) was taken apart on enwik8's validation. Its fast code
@@ -309,9 +315,11 @@ code is active on 0.15-0.23 of tokens, not 0.10-0.14 (no unit is dead under eith
 gain sits differs: Muon on qkv and mlp.0 alone gives the transformer all of it (1.759), Muon on W_e
 and W_f alone gives the Lobe a third (1.770 and 1.608), and on its other matrices three quarters
 (1.758 and 1.598). The mean direction is used, not wasted: the expansions' input less a running
-mean, under AdamW, costs 0.05-0.08 (Lobe 1.857 and 1.674, transformer 1.848). Hypothesis: AdamW
-gives the dominant direction the minor directions' share of each step; the check is AdamW's and
-Muon's cumulative updates projected on the input's principal directions. Under Muon the fast code's
+mean, under AdamW, costs 0.05-0.08 (Lobe 1.857 and 1.674, transformer 1.848). AdamW gives the
+dominant direction the minor directions' share of each step. Of W_e's cumulative update, projected
+on its input's principal directions, AdamW puts 0.07-0.08 on PC1 (the mean, |cos| 0.94-1.00) and
+0.58-0.66 on PCs 33-128 (stable rank 9-10); Muon puts 0.013-0.021 and 0.78-0.82 (stable rank
+38-53). The product-keyed W_f's update avoids PC1 under both (0.001-0.002). Under Muon the fast code's
 rarest tenth of units (active on 0.9% of bytes) gets 0.56-0.58 of the commonest tenth's (7-8%)
 update norm, the slow code's rows nearly even (0.89-1.02); W_f's rows are no more coherent than
 random under Muon (mean |cos| 0.074 against 0.071), 0.17 under AdamW. NorMuon (Li 2025: each output unit's
@@ -419,6 +427,17 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   16,384) leave enwik8 flat but hold a passage far longer: one repeated after 1k, 4k and 16k bytes
   of other text is helped by 0.499, 0.221 and -0.058 bits at 2,048 units and 0.736, 0.500 and 0.176
   at 16,384. Retention is capacity-limited; enwik8's text rarely repeats past about 2k bytes.
+  Addresses can be added at serving time without training (`grown`). Every unit splits in two by
+  a fixed random plane on the shared rank-16 key projection and its children inherit its row, so
+  the next read is unchanged (1e-6). The candidate holds a passage 1k/4k/16k/64k bytes on by
+  0.441/0.256/0.050/0.009 bits ungrown and, split at once, by 0.624/0.500/0.199/0.041 at 4 times
+  the rows, 0.727/0.676/0.387/0.140 at 16 and 0.783/0.778/0.534/0.281 at 64. Splitting at once
+  beats splitting call by call (0.665/0.609/0.348/0.133 by 4k bytes to 16 times). OWM's protected-
+  edit cost as the signal (sum_a k_a^2 / n_a, n_a the forgotten use count, against a threshold)
+  fires at every 1,024-byte call until the cap: on text a code is always full, so growth is a
+  budget, not a moment. On enwik8 carried, 16 times reads 1.5278 against 1.5316 and 64 times
+  1.5341, better in a stream's first quarter and worse late: a context's neighbours fall on other
+  sides of the planes, so what similar contexts shared is split among children.
 - The memories' keys through one shared projection of rank r (`pk_rank`), each memory then
   scoring its two grid sides from those r numbers: rank 16 frees the slow code to 500 and reads
   1.735-1.737 and 1.529-1.532 on three seeds against 1.743-1.745 and 1.529-1.533, 0.008 better
@@ -436,10 +455,12 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   1.529-1.532 with two, 0.011 better reset (four chunks: 1.746/1.530). Carrying streams halves the
   independent windows a step sees, and reset depends on that variety, as on batches below 16 (2,048
   x 8: 1.760); the memory learns to use its state within each 1,024-byte window, so carried
-  evaluation keeps its gain. 512 x 32 trades the two (1.716/1.541). Six and eight layers at equal
-  parameters (memories in the top two) read 1.719/1.523 and 1.721/1.524 (one seed) at 19% and 36%
-  longer graphed steps (22% and 52% eager), not kept; six layers' graphed step (8.98 ms) is still
-  shorter than the conv transformer's (9.54). Eight memories of 2,048 x 16 (eight times the values)
+  evaluation keeps its gain. 512 x 32 trades the two (1.716/1.541). Six layers at equal parameters
+  (memories in the top two) read 1.719-1.721/1.522-1.525 on three seeds at an 18.5% longer graphed
+  step (8.77 ms against 7.40), and four layers given that time, 2,963 steps, 1.709-1.714/1.516-1.520:
+  steps beat depth. The curve still falls 0.018 over its last 500 steps with the rate decayed, so
+  the candidate is step-limited. Eight layers read 1.721/1.524 (one seed) at 36% longer; six at full
+  width (1.19M parameters) 1.682/1.491. Not kept. Eight memories of 2,048 x 16 (eight times the values)
   read 1.737/1.518: values keep paying about 0.005 a doubling past twice. The baselines keep their
   own best recipe, 256 x 64: at 1,024-byte spans the conv transformer reads 1.805 and Gated DeltaNet
   1.926/1.850.
@@ -472,6 +493,23 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   143 and 197 deep over 1,024 steps (the field code's 145 and 149), longer than the kernel's 64
   chunks of 16: scheduling writes by their dependencies cannot shorten the critical path below
   chunking's, and chunks of 32 are slower (benchmarks.md).
+- A read gated across the memories (`agree`, section 1), for the collisions above: a one-address
+  collision in one memory is independent of the others, while a shared context lights all four.
+  At equal training time (the candidate given 2,618 steps for the gate's 4.7% of the step) it reads
+  1.718-1.723/1.523-1.529 on three seeds against 1.719-1.724/1.526-1.530, 0.001 reset and 0.003
+  carried better on every seed. Each gate fixed at its mean reads 1.738/1.555, so the gain is the
+  per-token agreement. Layer 2's gates spread wide (mean 0.58-0.63, sd 0.33-0.38) and layer 3's
+  amplify (1.27-1.50, sd 0.15-0.23). Kept. Not kept, one seed each: one bank shared by layers 2
+  and 3 (memories of 2,048 x 16 in place of each layer's 1,024 x 16), 1.724/1.530, whose layers
+  collide in it (read with each layer's writes kept to itself: 1.5275 against 1.5303); int4 at
+  twice the addresses, 1.5320 carried against int8's 1.5316 at 82 KB a layer against 74, the
+  rounding costing what the addresses gain (1.5265 in fp32 and int8); the next byte's embedding
+  as the value with no value map, 1.723/1.532, where each byte's mean value already explains 69%
+  and 50% of the stored values; a learned starting F (section 6). Not built: each code keeping its
+  fewest addresses that hold a share p of its energy (the adaptive selection of hierarchical sparse
+  attention, Lufkin 2026). On the trained candidate the code's energy is near-flat over its 8
+  (0.158 to 0.105 by rank), so p 0.8 keeps 6.9 and changes nothing (1.5241 against 1.5243) and p
+  0.6 keeps 5 and costs 0.001: the collisions sit on strong addresses as much as weak ones.
 - The write rate apart from the erase rate, F += beta (rho * u - F k) k^T with rho in (0, 2) a
   value channel (`wgate`, slow code 416): carried 0.005 better on each seed (1.583-1.589), reset
   unchanged. One ratio a step does nothing (1.753 and 1.590): it saturates near its bound (mean
@@ -492,25 +530,52 @@ Representative sparse-path learning curves at equal steps:
 
 Reset, in the transformer's own 256-byte windows, the dense squared Lobe leads the plain
 transformer by 0.116 bits and the transformer given its convolution by 0.026: the convolution is
-most of the reset lead. Carried it leads the best recurrent baseline, Gated DeltaNet, by 0.245
-bits at a third of the Lobe's state and by 0.283 at equal state. Gated DeltaNet gains 0.063
+most of the reset lead. Carried it leads Gated DeltaNet by 0.245 (RWKV-7 is the stronger
+baseline: Scaling, below) bits at a third of the Lobe's state and by 0.283 at equal state. Gated DeltaNet gains 0.063
 carrying its state; the Lobe 0.159, and the Lobe's latch alone read 1.860 (section 1).
-Hypothesis: the sparse-keyed fast compartment is the carried lead; the check is the Lobe's fast
-key made dense, or Gated DeltaNet's sparse, at equal state. The sparse-path curve passes the conv
+The sparse key is not the carried lead: the candidate's fast key made dense over its 1,024
+addresses (normalized, solved densely) reads 1.755/1.570 against 1.723/1.532. Its memory is worth
+the same, 0.133 reset and 0.280 carried with every read zeroed against 0.134 and 0.288, and its
+trained keys concentrate on their own (participation median 21 and 6 of 1,024; the top 8 units
+hold 0.48 and 0.75 of key energy). The lead is the memory's addresses, which training makes
+sparse either way; top-k makes them cheap. The 0.032 the dense model loses lies outside the
+memory, and TF32 is not the cause (1.7549 without it). Hypothesis: the dense key's gradient reaches
+the stream from every address, and noisier lower layers cost the rest; the check is that
+gradient's norm and its cosine with the slow path's, dense against sparse. The sparse-path curve passes the conv
 transformer's final loss at about step 1,100, 2.3 times fewer bytes (the plain transformer's at
 730). The dense path's crossing step is unmeasured. Within a window the transformer gains nothing past 64 bytes (positions 128-256: 1.859);
 the earlier Lobe read 1.769 at every position of a window, carried, so its memory lead was not
 the window's start. Transformer-XL trained on consecutive chunks does worse than the transformer
 on random windows. Recall costs text 0.1 bits (the earlier layer, at 2e-3, N 320).
 
-**Two sizes.** At d 512, 12,613,384 parameters and a slow width of 2,048, the paired comparison
-at 3e-3 gives sparse reset 1.6237 and carried 1.4602, dense squared 1.6048 and 1.4445. This is
-one seed at 2,500 steps. The 12.9M transformer reads 1.698 at its best measured rate, 2e-3.
-Its other rates give 1.774 at 1e-3, 1.755 at 3e-3, and 2.046 at 6e-3. Given the convolution it
-reads 1.642 at 2e-3; Gated DeltaNet, 4 heads and 12.9M, 1.728 reset and 1.605 carried at 3e-3,
-one rate each. The dense squared Lobe leads the conv transformer by 0.037 reset and Gated
-DeltaNet by 0.160 carried (0.245 at 827k). These are two sizes,
-not a scaling law or an independent learning-rate search for the dense squared path.
+**Scaling.** Each model on its own recipe (the Lobe at 16 x 1,024 bytes, the others at 64 x 256),
+Muon, 2,500 steps, one seed, the same learning rates tried for every model at a size (0.1M: 1.2e-2
+to 9.6e-2 by doubling; 12.9M: 3e-3, 6e-3, 1.2e-2), each at its best. Reset / carried:
+
+| size | Lobe | conv transformer | RWKV-7 | Gated DeltaNet | Sparse Delta Memory |
+|---|---|---|---|---|---|
+| 0.1M (d 40) | 2.045 / 1.827 | 2.163 | 2.155 / 2.109 | 2.228 / 2.170 | 2.230 / 2.188 |
+| 0.9M (d 128) | 1.718-1.723 / 1.523-1.529 (3 seeds) | 1.747 | 1.802 / 1.706 | 1.901 / 1.832 | |
+| 12.9M (d 512) | 1.553 / 1.373 | 1.568 | 1.595 / 1.469 | 1.703 / 1.610 | |
+
+The best rates: at 0.1M 4.8e-2 for the Lobe, the conv transformer (tied at 9.6e-2) and RWKV-7, and
+2.4e-2 for Gated DeltaNet and Sparse Delta Memory; at 0.9M RWKV-7 at 1.2e-2 of 6e-3 to 2.4e-2,
+the others as above; at 12.9M 6e-3 for all but RWKV-7, 3e-3 (its grid's edge). The Lobe leads at
+every size, by less as size grows: reset over the conv transformer 0.118, 0.027 and 0.015;
+carried over RWKV-7, the strongest baseline, 0.282, 0.180 and 0.096. The lead is a head start.
+Along the curves the carried lead over RWKV-7 is 0.36-0.53 at steps 100-250 at every size and
+shrinks through training, faster the larger the model (12.9M: 0.531 at step 100, 0.208 at 1,000,
+0.096 at 2,500; 0.1M: 0.448, 0.379, 0.282). None of the Lobe's fixed sizes explains it at 12.9M
+(one seed each): its memory is worth a little less (every read zeroed: 0.117/0.248 against
+0.137/0.293 at 0.9M), four times its addresses gain 0.008 carried (1.551/1.365), four times its
+values at equal parameters lose (1.578/1.392), as wider values did at 0.9M, and keys through rank
+64 lose (1.572/1.378). So the Lobe reaches a quality sooner, which is section 7's bar, and
+whether its lead survives more steps per parameter is open: the check is the 12.9M pair trained
+four times longer. Sparse Delta Memory, run here as an exact dense solve over its N = (d/4)^2
+slots, reads like Gated DeltaNet, whose mixer it is, at 0.1M. At 0.9M that solve costs 383 ms a
+step (16 minutes a run), and at 12.9M it is out of reach; its sparse solve is this repository's
+kernel with decay on the written slots added. The 100M point is not run yet. Importance-sampled
+weight gradients cost 0.054-0.059 at 12.9M (section 6).
 
 **Trials.** Section 1's table holds the current layer's. On the earlier two-code layer at 2e-3
 (1.901 carried), choices the current layer keeps: no phase rings 1.829 (rings 4 of 16: 1.846);
@@ -660,15 +725,18 @@ for 0.011 bits is dearer than depth (19% for 0.004-0.008, section 5) or more ste
   compartments' short-term memory consolidated, forward-only). With F_0's 65k parameters added,
   1.780 and 1.617 against 1.778 and 1.617; at equal parameters (slow code 384), 1.792-1.793 and
   1.627-1.632 for backprop alone and time constants of 10 and 100 steps, no gap growing along the
-  curve. Hypothesis: what streams hold in common, the slow weights already learn; the check is
-  zeroing the trained F_0 (little loss change) and regressing F_0's read on the slow
-  compartment's output (high R^2).
+  curve. On the candidate, by backprop: 1.722/1.530 against 1.723/1.532 at 131k more parameters.
+  Zeroing its trained F_0 costs 0.003 reset and 0.0002 carried, front-loaded (0.0065 in a window's
+  first 16 bytes, 0.0026 past 64). Its read is a tenth of the slow output's size and only 13-22%
+  predictable from it (held-out R^2, layers 2 and 3). So the slow weights do not already hold
+  what F_0 holds, as had been supposed; it holds too little, and only until a stream's own writes
+  replace it.
 
 **Wall per multiply-add.** At the candidate's shape (16 x 1,024 bytes) a training step replayed
-as one CUDA graph is 7.55 ms against the conv transformer's 9.54 at its 64 x 256 (benchmarks.md),
-21% shorter, and reads 1.723 reset against 1.747: the Lobe leads in quality and in time a step.
-Eager, the Lobe's step is bound by launching its smaller kernels (12.29 ms against 11.04); its
-GPU work is 7.40 ms against 9.12. Sparse slow reads may reduce backward work at larger N. The
+as one CUDA graph is 7.78 ms against the conv transformer's 9.07 at its 64 x 256 (benchmarks.md),
+14% shorter, and reads 1.718-1.723 reset against 1.747: the Lobe leads in quality and in time a
+step. At 12.9M the steps are 52.1 and 54.8 ms. Eager, the Lobe's step is bound by launching its
+smaller kernels (13.13 ms against 10.34). Sparse slow reads may reduce backward work at larger N. The
 hidden matrices' weight-gradient GEMMs are 0.96 ms of the step (24.7 GFLOP). Of their gradients
 sum_i delta_i x_i^T, the exact token-mean term n mean(delta) mean(x)^T holds 22% of the energy
 trained (66% at initialization; cosine 0.3-0.9 with the gradient by matrix, highest at W_u):
@@ -677,7 +745,16 @@ mean|| ||x_i - mean||) needs 54% of the tokens for a variance of 1% of ||G||^2 a
 centering (uniform sampling 98%; at initialization 34% and 40%), and Muon's update from the
 sampled gradient has cosine 0.72-0.87 with the exact one (3 draws). The mean is not the lever,
 importance sampling is, and the share it can keep rises with training rather than falls, so its
-ceiling here is the GEMMs' 13% of the step; it stays for the scaling points (section 9).
+ceiling here is the GEMMs' 13% of the step. At 12.9M (d 512) importance sampling of 54% of tokens
+is slower and worse (not kept; the code is in git history). The step lengthens (the Lobe's 52.2 to 55.8 ms, the conv
+transformer's 54.6 to 57.5): the GEMMs it thins fall from 7.27 to 2.98 ms, but the tokens' norms
+and gathers are full passes over the activations (4.1 ms). A GEMM costs in x out multiply-adds a
+token and a pass (in + out) values, so only a GEMM that gathers its own rows from norms computed
+upstream could pay, and only at larger widths. The loss is 0.059/0.055 worse for the Lobe
+(1.612/1.428) and 0.054 for the conv transformer (1.622), more than a fifth of the steps would
+cost. Hypothesis: Muon's orthogonalization promotes the sampling noise in the gradient's small
+singular directions to full-size steps (its update from a sampled gradient has cosine 0.72-0.87
+with the exact one at 0.9M); the check is the same sampling under AdamW. Not kept.
 
 The hypothesis, stated so it can lose: the layer on the bit front end keeps its data efficiency
 on bytes and, with the kernel, reaches every target of section 7 in less wall time than the
@@ -802,6 +879,24 @@ lets a seed learn its count there, where it drifts; phase rings rounded to whole
 do not learn (parity 0.58-0.67 at 64). So counting domains run on 2I rings alone; text runs
 without rings, which cost it 0.07-0.1 bits.
 
+Counts modulo a prime 2I lacks, by affine registers over F_p (`aregs`, section 1). Each step
+chooses one of the p^2 maps s -> a s + b by an exact straight-through argmax (the chosen map's 0/1
+matrix forward, the softmax's gradient back), and a register's state is a prefix product of those
+matrices: exact at any length, as 2I is. Trained at 64 as above, 3 seeds, `lobe2-norings`:
+
+| model | parity 1,024 | mod 5, 1,024 | S3, 1,024 | mod 7, 64 | 256 | 1,024 |
+|---|---|---|---|---|---|---|
+| 16 quaternion rings in 2I (`lobe2-icos`) | 1.00 | 0.93-1.00 | 1.00 | 0.33-0.37 | 0.18-0.21 | 0.16 |
+| 16 registers over F_7 (`+aff7`) | 1.00 | 0.20-0.23 | 0.34-0.35 | 1.00 | 1.00 | 1.00 |
+| 8 each over F_3, F_5 and F_7 (`+aff357`) | 1.00 | 1.00 | 1.00 | 0.22-1.00 | 0.16-1.00 | 0.15-1.00 |
+
+2I has no element of order 7. F_7's affine group AGL(1, 7) has none of order 5, and its quotient by
+the translations is abelian, so S3 does not embed in it; AGL(1, 3) is S3. Each failure is a group
+that cannot hold the count. Three primes' registers hold parity, mod 5 and S3 on every seed but mod
+7 on one of three. Hypothesis: the controller must route the count to the 8 registers over F_7
+among 24; the check is the failed seeds' F_7 states against the count. The registers run 2.8
+times 2I's time (278 s against 98 for mod 7), from p^2 maps a step and p x p products in the scan.
+
 Relatives. Linear attention is the fast compartment's dense corner: one compartment, dense
 keys, every token written without correction, the state dropped at the window's edge (Schlag
 2021); softmax attention approximates a sparse distributed memory (Bricken and Pehlevan 2021).
@@ -826,25 +921,19 @@ stays in the section each item names.
 
 **Next, in order.**
 
-1. Depth at graphed cost: six layers read 0.004 reset and 0.008 carried better (one seed) for a
-   19% longer graphed step, still shorter than the conv transformer's; seeds, and the two at
-   equal training time, decide it (section 5).
-2. The sparse kernel at many sequences and its determinism: it ties the step kernel at 256
-   (streams x memories), the backward's atomic adds and the post kernel's registers (216 at one
-   warp) the levers, before runs at batch 64 with several memories; and the atomic adds make
-   repeats of a seed differ (the candidate's carried by 0.003, as its seeds do; an agent by a
-   goal), where paired comparisons want them equal: written rows summed once a chunk, as the
-   int8 forward does (benchmarks.md).
-3. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
-   share (section 5); consolidation's null (section 6).
-4. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3
-   (a nonzero) S3, with a = 1 a count mod p; the test for counts mod 7 (section 10). Their
-   training is not the limit on increment (section 8): what is missing is the program's inference
-   from two demonstrations, which a more expressive transition does not supply by itself.
-5. Growth when a code fills (section 10's last item).
-6. Stage 5's scaling points, every model on its own best recipe, with importance sampling of
-   weight-gradient terms at d 512 and up (at d 128 it could keep 54% of tokens at 1% variance,
-   34% at initialization; the exact mean term is not the lever, section 6).
+1. The head start at more steps: the 12.9M Lobe and RWKV-7 trained four times longer, which
+   decides whether the lead survives more steps per parameter or closes (section 5). RWKV-7's
+   plain-torch solver takes 229 ms a step there (38 minutes for 10,000 steps), so its chunked
+   solve as a kernel comes first.
+2. The 100M point, its projection stated before it starts (deferred).
+3. The dense key's 0.032 outside the memory: the stream gradient's norm and its cosine with the
+   slow path's, dense against sparse (section 5).
+4. Sparse Delta Memory on the sparse kernel, decay on the written slots added to `sparse_delta`:
+   its dense solve costs 383 ms a step at 0.9M and cannot run at 12.9M (section 5).
+5. A gate within a memory by how many of a read's addresses agree, the collision noise's next
+   form after `agree` (section 5, musings.md).
+6. Routing a count to the registers that can hold it: registers over three primes find mod 7 on
+   one seed of three (section 8).
 
 **Stages.**
 
@@ -854,25 +943,23 @@ stays in the section each item names.
 3. **Speed**, done (benchmarks.md): the sparse delta rule solves 16 steps at a time, the
    sequential walk over chunks gathering and scattering only the rows the codes select, F updated
    in place (int8 rows too, at no cost in time); the product-keyed code and the squared rectifier
-   fused; training steps replayed as one CUDA graph. The candidate's step is 7.55 ms against the
-   conv transformer's 9.54. Eager steps remain 7-12% slower at d 512 and 1,024 (unmeasured
-   graphed). Event-based counts remove O(B T N_f) scratch, and captured actor steps are 12.5
+   fused; training steps replayed as one CUDA graph. The candidate's step is 7.78 ms against the
+   conv transformer's 9.07, and 52.1 against 54.8 at d 512. Event-based counts remove O(B T N_f) scratch, and captured actor steps are 12.5
    times faster at the measured batch. Product keys make the slow code 26% faster than the
    transformer at d 1,024 and cost 0.05 bits at d 128 and 512, so the dense code stays. Muon's
-   step is one CUDA graph.
+   step is one CUDA graph, and runs repeat to the bit.
 4. **Bits**, not started: section 3's front end in bits per byte, with the unit swap.
-5. **Scaling**, partial (two points, section 5, AdamW): the dense squared lead over the conv
-   transformer is 0.026 reset at 827k and 0.037 at 12.6M; over Gated DeltaNet carried, 0.245 and
-   0.160. With Muon at 827k the windowed lead is gone and the carried one holds (0.246). Open:
-   0.1M and 100M, with RWKV-7 and Sparse Delta Memory beside them, each tuned at an equal trial
-   count.
+5. **Scaling**, partial (three points, section 5): the lead over the conv transformer is 0.118,
+   0.027 and 0.015 reset at 0.1M, 0.9M and 12.9M, over RWKV-7 0.282, 0.180 and 0.096 carried, a
+   head start that training narrows. Open: 100M, and the lead at more steps.
 6. **Images**, partial: MNIST as patches (section 5). Open: two rings per scan, one turned by a
    column step and one by a row step; CIFAR-10; classes added after training, written by the
    compartments alone, with old classes measured.
 7. **Agents**, partial: CartPole and the water maze (section 5). Open: harder memory tasks; a
    real-time strategy environment, BroodWarBot's game.
 8. **Exact rings**, done (section 8): quaternion rings snapped to 2I count and permute exactly at
-   any length. Open: counts mod q outside 2I's orders (2, 3, 5), and nesting.
+   any length, and affine registers over F_p count mod p (mod 7 exact, where 2I fails). Open:
+   one bank for every count, and nesting.
 9. **Teachers in place of backprop after training**, not started: the slow compartment keeps
    learning online from a local error (synthetic gradients, the dopamine neurons' role). The
    identity path, measured as a trainer from scratch (section 6), is its candidate error.
@@ -888,8 +975,10 @@ Research questions not yet in section 9's queue.
 - One configuration: forgotten counts serve rename and recall and are neutral on text, signed keys
   serve only recall, Boolean registers held-out rules but not increment; which parts each domain
   needs, and a learned choice between them.
-- Counts mod q for q outside {2, 3, 5}: phase rings drift, and rounded ones do not learn. A ring
-  snapped to the cyclic group of order q, by the same straight-through snap as 2I, is the test.
+- Counts by any group: affine registers over F_p count mod p exactly (section 8), but registers
+  over several primes find a count on one seed of three. Routing a count to the registers that can
+  hold it, and composite moduli through several primes (mod 6 over F_2 and F_3) or a multiplier of
+  that order (Z_9 inside F_19's), are untested.
 - Recall at scale: capacity follows N_f (section 8); 100k tokens of distinct facts need N_f in the
   tens of thousands, which the sparse kernel affords: a step touches k rows, F updated in place.
 - Rules from examples: increment from two demonstrations at 0.35-0.43 of 32-bit queries, half of
@@ -902,7 +991,10 @@ Research questions not yet in section 9's queue.
 - More compartments: the fly's compartments share the Kenyon cells' axons and differ in their
   teacher and output neuron, so more compartments are more value maps and rates over the one
   code, as predict and recall are; not partitions of the code, which divide its capacity.
-- When a code is full: OWM's protected-edit cost ||r||^2 / ||q||^2 as the signal to grow N.
+- Growth chosen by the task: splitting units at serving time trades what neighbouring contexts
+  share against retention (section 5). On text a code is always full, so OWM's fill signal cannot
+  pick the moment. A split learned in training, in place of random planes, and the budget set by a
+  stream's measured repeat horizon, are untested.
 
 Not taken: a phase-locking term (sin K phi) on the rings, which makes them nonlinear in their own
 state and no longer a parallel sum; ring phases inside the code, which give one context
@@ -931,7 +1023,8 @@ al. 2024, arXiv:2411.12537. Dai et al. 2019, Transformer-XL, arXiv:1901.02860. M
 2025, H-Net, arXiv:2507.07955. Geva et al. 2021, arXiv:2012.14913. Jaderberg et al. 2017,
 synthetic gradients, arXiv:1608.05343. Zeng et al. 2019, OWM, Nat. Mach. Intell. 1:364. Mahoney,
 enwik8, mattmahoney.net/dc/textdata. Cabannes et al. 2026, Sparse Delta Memory, arXiv:2607.07386.
-Siems et al. 2025, DeltaProduct, arXiv:2502.10297.
+Siems et al. 2025, DeltaProduct, arXiv:2502.10297. Lufkin et al. 2026, hierarchical sparse
+attention, arXiv:2610.42112.
 So et al. 2021, Primer, [arXiv:2109.08668](https://arxiv.org/abs/2109.08668). Gated DeltaNet-2,
 arXiv:2605.22791. Gülbahar et al. 2026, Noise,
 github.com/qlabs-eng/noise.

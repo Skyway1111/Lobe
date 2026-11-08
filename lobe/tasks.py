@@ -21,6 +21,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+import torch._inductor.config
 import torch.nn.functional as F
 from torch.utils._pytree import tree_flatten, tree_map
 
@@ -36,6 +37,9 @@ def amp():
 
 
 torch.backends.cuda.matmul.allow_tf32 = True
+torch._inductor.config.deterministic = True  # one config a compiled reduction, not the fastest timed: runs repeat
+torch._dynamo.config.recompile_limit = 64  # a static Newton-Schulz graph a shape, for every model a run trains
+torch.cuda.set_per_process_memory_fraction(0.85)  # past the card, Windows spills into system RAM rather than failing
 FLAGS = {
     "nofast": {"modes": ()},
     "predict": {"modes": ("predict",)},
@@ -61,6 +65,8 @@ FLAGS = {
     "mean": {"mean": True},
     "forget": {"usage": True, "forget": 0.99},
     "breg16": {"bregs": 16},
+    "aff7": {"aregs": {7: 16}},  # affine registers over F_7
+    "aff357": {"aregs": {3: 8, 5: 8, 7: 8}},
     "wgate": {"write": True},  # the fast compartment's write rate apart from its erase rate
     "pk16": {"pk": 16},  # the fast code addressed by product keys (with f256)
     "pk32": {"pk": 32},  # (with f1024)
@@ -70,17 +76,18 @@ FLAGS = {
     "pk64x128": {"pk": (64, 128)},  # (with f8192)
     "pk128": {"pk": 128},  # (with f16384)
     "int8": {"state_bits": 8},  # F carried in int8 (serving; train in fp32)
-    "adamw": {"opt": "adamw"},  # training options: AdamW on every parameter, not Muon
+    "adamw": {"opt": "adamw"},
+    "agree": {"agree": True},
 }
 FLAGS |= {
-    f"n{n}": {"N": n} for n in range(64, 4097, 4)
+    f"n{n}": {"N": n} for n in range(64, 8193, 4)
 }  # the slow code's width
 FLAGS |= {
     f"f{n}": {"fast_N": n} for n in (128, 256, 512, 1024, 2048, 4096, 8192, 16384)
 }  # the compartments' own code (two codes)
 FLAGS |= {f"dv{n}": {"dv": n} for n in (16, 32, 64)}  # the width of the stored values
 FLAGS |= {f"k{n}": {"k": n} for n in (8, 16)} | {f"fk{n}": {"fast_k": n} for n in (2, 4, 8, 16, 32)}
-FLAGS |= {f"heads{n}": {"heads": n} for n in (1, 2)}  # gdn and transformer heads
+FLAGS |= {f"heads{n}": {"heads": n} for n in (1, 2, 4, 8)}  # gdn, transformer and sdm heads
 FLAGS |= {f"fh{n}": {"fast_heads": n} for n in (2, 4, 8, 16, 32)}  # independent fast memories a layer
 FLAGS |= {f"fdv{n}": {"fast_dv": n} for n in (8, 16, 24, 32, 48, 64, 96, 128, 256)}  # F's value width
 FLAGS |= {f"pkr{n}": {"pk_rank": n} for n in (2, 4, 8, 16, 32, 64)}  # product keys through a shared projection
@@ -102,12 +109,8 @@ def variant(name):
     return base, kw, carry
 
 
-def detach(states):
-    return tree_map(lambda t: t.detach() if isinstance(t, torch.Tensor) else t, states)
-
-
 # ------------------------------------------------------------------ optimizers
-@torch.compile
+@torch.compile(dynamic=False)  # a static graph a shape: the same kernels whatever was compiled before
 def orthogonal(G, m, mu: float):
     """Nesterov momentum, then Newton-Schulz to the nearest semi-orthogonal matrix (Jordan's
     quintic, 5 steps) for a batch of wide matrices; the RMS scaled to AdamW's (0.2 sqrt(width))."""
@@ -191,6 +194,7 @@ class Graphed:
         torch.cuda.current_stream().wait_stream(side)
         for p in net.parameters():
             p.grad = None
+        torch.cuda.empty_cache()  # the warm-up's blocks, or the capture's private pool doubles them
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph):
             step(net, self.x, None)
@@ -198,6 +202,45 @@ class Graphed:
     def __call__(self, x):
         self.x.copy_(x)
         self.graph.replay()
+
+
+class GraphedCarry(Graphed):
+    """A carried training step as one CUDA graph: the state between steps lives in fixed buffers
+    (zeros start a stream, as an empty state does), read by the captured step and overwritten with
+    its new state after the backward."""
+
+    def __init__(self, net, x):  # noqa: PLW0231 - the capture differs from Graphed's
+        self.x = x.clone()
+        with torch.no_grad(), amp():
+            _, st = net(self.x[:, :-1], [()] * len(net.layers))
+        self.st = tree_map(lambda t: torch.zeros_like(t) if isinstance(t, torch.Tensor) else t, st)
+        for p in net.parameters():
+            p.grad = None
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                self.run(net)
+        torch.cuda.current_stream().wait_stream(side)
+        for p in net.parameters():
+            p.grad = None
+        torch.cuda.empty_cache()  # the warm-up's blocks, or the capture's private pool doubles them
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            self.run(net)
+        self.reset()
+
+    def run(self, net):
+        new = step(net, self.x, self.st)
+        with torch.no_grad():
+            for dst, src in zip(tree_flatten(self.st)[0], tree_flatten(new)[0], strict=True):
+                if isinstance(dst, torch.Tensor):
+                    dst.copy_(src).detach_()  # a state updated in place leaves the step as its output
+
+    def reset(self):
+        for t in tree_flatten(self.st)[0]:
+            if isinstance(t, torch.Tensor):
+                t.zero_()
 
 
 def step(net, x, states):
@@ -252,26 +295,23 @@ def text(
         opts = optimizers(net, lr, rule, wd)
         g = torch.Generator(device=DEV).manual_seed(seed)
         held = carry and chunks > 1  # a state carried between training steps
-        t0, states, chunk, curve, graph = time.time(), None, 0, [], None
+        t0, chunk, curve, graph = time.time(), 0, [], None
         for s in range(steps):
             for opt in opts:
                 cosine(opt, s, steps, lr)
-            if chunk == 0:
+            start = chunk == 0
+            if start:
                 i = torch.randint(0, len(tr) - chunks * T - 1, (batch,), device=DEV, generator=g)
-                states = [()] * layers if held else None
             elif jump:
                 hop = torch.rand(batch, device=DEV, generator=g) < jump
                 new = torch.randint(0, len(tr) - chunks * T - 1, (batch,), device=DEV, generator=g)
                 i = torch.where(hop, new, i)
             x = tr[(i + chunk * T)[:, None] + torch.arange(T + 1, device=DEV)]
             chunk = (chunk + 1) % chunks if held else 0
-            if held:
-                for opt in opts:
-                    opt.zero_grad()
-                states = detach(step(net, x, states))
-            else:
-                graph = graph or Graphed(net, x)
-                graph(x)
+            graph = graph or (GraphedCarry if held else Graphed)(net, x)
+            if held and start:
+                graph.reset()
+            graph(x)
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
             for opt in opts:
                 opt.step()
@@ -300,7 +340,7 @@ def text(
                + ("" if chunks == 8 else f"-ch{chunks}") + ("" if not jump else f"-jump{jump:g}")
                + ("" if d == 128 else f"-d{d}") + ("" if batch == 64 else f"-b{batch}")
                + ("" if T == 256 else f"-T{T}") + ("" if wd == 0.05 else f"-wd{wd:g}")
-               + ("" if layers == 4 else f"-L{layers}"))  # fmt: skip
+               + ("" if layers == 4 else f"-L{layers}") + ("" if steps == 2500 else f"-s{steps}"))  # fmt: skip
         torch.save(net.state_dict(), DATA / f"{data}-{name}{tag}.pt")
 
 
@@ -476,7 +516,7 @@ class Actor:
         self.net = net
         self.graph = None
         self.reset()
-        if not example.is_cuda or any(layer.quats or layer.bregs for layer in net.layers):
+        if not example.is_cuda or any(layer.quats or layer.bregs or layer.aregs for layer in net.layers):
             return  # these paths copy CPU tables and cannot be captured
         self.input = torch.empty_strided(
             example.shape, example.stride(), device=example.device, dtype=example.dtype
@@ -594,6 +634,7 @@ if __name__ == "__main__":
     p.add_argument("--window", type=int, default=256, help="validation windows and chunks")
     p.add_argument("--wd", type=float, default=0.05, help="weight decay")
     p.add_argument("--layers", type=int, default=4)
+    p.add_argument("--steps", type=int, default=2500)
     a = p.parse_args()
     AMP = a.amp
     if a.task == "text":
@@ -610,6 +651,7 @@ if __name__ == "__main__":
             window=a.window,
             wd=a.wd,
             layers=a.layers,
+            steps=a.steps,
         )
     elif a.task == "persist":
         persist(a.names, a.data, lr=a.lr, jump=a.jump)

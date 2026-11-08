@@ -1,22 +1,25 @@
 # Benchmarks
 
-Current numbers on the development machine (RTX 5080, 16 cores), 2026-11-07. Earlier
+Current numbers on the development machine (RTX 5080, 16 cores), 2026-11-08. Earlier
 measurements are in git history.
 
 **The training step at the candidate's shape.** The text candidate (four product-keyed memories
-of 1,024 x 16 in layers 2-3, 828,126 parameters) at 16 x 1,024 bytes against the conv transformer
-at its own 64 x 256 (861,696), Muon and fused AdamW, median of seven interleaved rounds of 10:
+of 1,024 x 16 in layers 2-3, their reads gated by agreement, 828,142 parameters) at 16 x 1,024
+bytes against the conv transformer at its own 64 x 256 (861,696), Muon and fused AdamW, the whole
+step with the optimizers, median of seven interleaved rounds of 10:
 
-| step | eager | forward and backward one CUDA graph | GPU busy | `torch.compile` |
-|---|---|---|---|---|
-| Lobe, 4 layers | 12.29 ms | 7.55 ms | 7.40 ms | 8.23 ms |
-| Lobe, 6 / 8 layers (memories in the top two, equal parameters) | 15.59 / 18.99 | 8.98 / 10.25 | 8.64 / 10.01 | |
-| conv transformer | 11.04 | 9.54 | 9.12 | 9.44 |
+| step | eager | forward and backward one CUDA graph |
+|---|---|---|
+| Lobe, 4 layers | 13.13 ms | 7.78 ms |
+| the same without `agree` | 11.82 | 7.37 |
+| Lobe, 6 layers (memories in the top two, equal parameters) | 16.53 | 9.09 |
+| conv transformer | 10.34 | 9.07 |
 
 A graphed step takes its GPU time; eager, the Lobe step is bound by the CPU's launches (4.4 ms
 to enqueue the forward and 7.0 the backward against 7.4 of GPU work), the transformer's by the
-GPU. `tasks text` replays every step that carries no state between optimizer steps
-(`tasks.Graphed`): a 2,500-step candidate run takes 0.5 min with its validations. What took the
+GPU. `tasks text` replays every training step as one CUDA graph (`tasks.Graphed`; with state
+carried between steps, `GraphedCarry`, the state in fixed buffers): a 2,500-step candidate run
+takes 0.5 min with its validations, and Gated DeltaNet's carried run at d 40 0.9 min, not 9.8. What took the
 Lobe's GPU time from 11.06 to 7.40 ms: the product-keyed code fused (`pk_code`: each side's top 8,
 the top 8 of their 64 sums, rectified and normalized, 0.09 ms a layer forward and backward, where
 three `torch.topk` sorts took 0.65) and the squared rectifier fused (`relu2`, one kernel each way
@@ -25,7 +28,7 @@ two memory layers). The compiled forward matches eager to 4e-5 with or without c
 
 | What | Time | Notes |
 |---|---|---|
-| sparse delta rule, forward and backward, 1,024 steps, N 1,024, 16 values, k 8 (`sparse_delta`) | 64 sequences 0.38 ms | the step-by-step kernel it replaced 1.03; 16 sequences 0.25 / 0.60, 256: 1.53 / 1.45 |
+| sparse delta rule, forward and backward, 1,024 steps, N 1,024, 16 values, k 8 (`sparse_delta`), GPU time | 16 / 64 / 256 sequences 0.28 / 0.40 / 2.08 ms | with atomic adds in any order 0.23 / 0.34 / 1.83; the post kernel at 1 / 2 / 4 warps 0.11 / 0.16 / 0.25 ms at 64 |
 | decoding one byte a call, carried, the candidate: fp32 / int8 F | 3.67 / 3.62 ms at batch 16; 3.35 / 3.29 at 1 | before, 3.91 / 4.26 and 3.61 / 3.90; state 520.8 / 152.8 KiB a stream; byte by byte 1.6081 bits either way |
 | the same, 256 bytes a call | 3.86 / 3.78 ms at batch 16 | before, 4.01 / 4.33 |
 | top k 28 of 448 over 64 x 256 rows (`top`, any N) | 0.122 ms; 16-bit 0.076 ms | `torch.topk` 0.456 ms |
@@ -58,11 +61,16 @@ shorten the chain: on the candidate's codes the longest dependent chain of write
 addresses is 143 and 197 steps over 1,024 (layers 2 and 3), longer than 64 chunks. F carried is
 updated in place, so a decoded byte touches only the rows its codes select: the int8 bank is no
 longer converted whole each call, and the backward copies F only when the caller keeps it (no
-carried training state at `--chunks 1`, so no copy). The fp32 writes and the backward add with
-atomics, so a run's last bits vary between repeats: three runs of the candidate's seed 0 read
-1.723-1.724 reset and 1.531-1.534 carried (as wide as its seeds), an agent's chaotic returns by a
-goal or more on one seed (the maze 4.76 and 6.08; the step kernel repeated exactly). Over 12 seeds
-of the maze (uniform product-keyed memories) it reads 5.81 (sd 1.15) against the step kernel's 6.30
+carried training state at `--chunks 1`, so no copy). Runs repeat to the bit. The kernels' atomic
+adds go in rank rounds: a slot's rank is the count of earlier steps in its chunk with a nonzero
+value on the same unit (counted in the prep kernel from the chunk's match tiles), and round r adds
+only rank-r slots, a barrier between rounds, so each row takes its adds in step order. Together
+with the embedding's backward as a one-hot GEMM and Muon's Newton-Schulz compiled static, the
+candidate's parameters after 300 steps are bit-identical across runs. The rounds cost the kernels
+14-18% and the step nothing (7.38 ms graphed). Before, repeats of a seed differed as much as seeds
+do (carried 1.531-1.534), and an agent's returns by a goal. The post kernel stays at one warp: its
+tiles (16 x 8 x 16) fit one, and more only add synchronization. Over 12 seeds of the maze (uniform
+product-keyed memories) the chunked kernel reads 5.81 (sd 1.15) against the step kernel's 6.30
 (0.96), paired -0.50 +- 0.43, the last six seeds even (5.91 against 5.95).
 
 What did not pay: the gathered rows saved for the backward (67 MB a layer, 160 us to read back
@@ -90,8 +98,29 @@ than sparse at these widths:
 | 512 | 12.61M / 12.87M | 57.27 ms | 59.22 ms | 52.99 ms |
 | 1,024 | 49.34M / 50.91M | 155.80 ms | 161.34 ms | 150.64 ms |
 
-Peak extra allocations at d 1,024 are 5,234, 4,977 and 4,835 MiB respectively. Large-width
-graphed timing is unmeasured. Raw measurements are in `data/research-nov7/`.
+Peak extra allocations at d 1,024 are 5,234, 4,977 and 4,835 MiB respectively. Raw measurements
+are in `data/research-nov7/`.
+
+**Steps at the scaling points** (design.md section 5), graphed, as `tasks text` reports them: the
+Lobe at 16 x 1,024 bytes, the others at 64 x 256. Gated DeltaNet, RWKV-7 and Sparse Delta Memory
+are this repository's plain-torch chunked solvers, not their authors' kernels, so their times are
+an upper bound; the models are compared at equal steps.
+
+| d (parameters) | Lobe | conv transformer | Gated DeltaNet | RWKV-7 | Sparse Delta Memory |
+|---|---|---|---|---|---|
+| 40 (0.1M) | 4.4 ms | 9.7 | 14.9 | 24.2 | 20.9 |
+| 128 (0.9M) | 7.8 | 9.1 | 20.6 | 42.3 | 383 (dense solve over 1,024 slots) |
+| 512 (12.9M) | 52.1 | 54.8 | 95.0 | 229 | |
+
+Importance-sampled weight gradients (54% of tokens; not kept, code in git history) lengthen the d 512 step: the Lobe's
+from 52.2 to 55.8 ms, the conv transformer's from 54.6 to 57.5. In the transformer's kernels the
+weight-gradient GEMMs fall from 7.27 to 2.98 ms, while the tokens' norms (2.07 ms) and the gathers
+(2.02) are full passes over the activations.
+
+A captured step reserves what one eager step does: `Graphed` releases the warm-up's cached blocks
+before capture, which the capture's private pool would otherwise double (RWKV-7 at d 512, batch
+64: 10.1 GiB, about 20 without, past the card). Each process is capped at 85% of the card, since
+past it Windows spills into system RAM rather than failing.
 
 At d 1,024 the slow code's dense (B, T, 4d) tensor and the top k over 4,096 units lead. Under TF32
 a sequence read in pieces of other lengths changes the GEMMs' rounding (1e-4), and a code's

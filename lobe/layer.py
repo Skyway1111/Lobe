@@ -63,7 +63,21 @@ def dense(idx, v, N):
     return v.new_zeros(*v.shape[:-1], N).scatter_(-1, idx, v)
 
 
+@torch.compile(dynamic=False)
+def agree(R, Wm, w, H: int):
+    """Each of H memories' reads times 2 sigmoid(w0 cos + w1), cos between its output W_h r_h and
+    the others' summed, from one product with Q = W^T W and its diagonal blocks: cross_h = r_h .
+    (Q r)_h = o_h . y, own_h = |o_h|^2."""
+    Q = Wm.T @ Wm
+    Qd = Q * torch.block_diag(*Q.new_ones(H, Q.shape[0] // H, Q.shape[0] // H))
+    cross, own = (R.repeat(1, 1, 2) * (R @ torch.cat([Q, Qd], 1))).unflatten(-1, (2, H, -1)).sum(-1).unbind(-2)
+    rest = cross.sum(-1, keepdim=True) - 2 * cross + own  # |sum of the others|^2
+    cos = (cross - own) / ((own * rest).clamp_min(1e-12).sqrt())
+    return (R.unflatten(-1, (H, -1)) * (2 * torch.sigmoid(w[0] * cos + w[1]))[..., None]).flatten(-2)
+
+
 class Lobe(nn.Module):
+    grown = 0  # splits of every fast unit so far (`split`): a serving-time setting
     """design.md section 1. N, k: the code. fast_N, fast_k: the compartments' own code (section
     2); without them the compartments share the slow code. dv: the width of the values the
     compartments store (F is dv x N). conv: the causal convolution's width, 0 for none. beta_max 2
@@ -79,13 +93,14 @@ class Lobe(nn.Module):
     16-bit scale a unit's row (`int8_rows`); without gradient on the GPU the kernel updates the
     int8 rows in place, a written row requantized once a chunk. fast_heads: independent fast memories,
     each its own product key, values (fast_dv / heads wide) and rate. pk_rank: the product keys
-    read x through a shared projection of that rank."""
+    read x through a shared projection of that rank. aregs {p: n}: n affine registers over F_p,
+    each step one of the p^2 maps s -> a s + b mod p (straight-through), exact at any length."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
                  conv=4, raw=False, latch=False, hash=True, exact=False, bits=32, forget=None,
                  bregs=0, square=False, write=0, pk=0, fast_dv=None, state_bits=32, fast_heads=1,
-                 pk_rank=0):  # fmt: skip
+                 pk_rank=0, aregs=None, agree=False):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
@@ -100,6 +115,9 @@ class Lobe(nn.Module):
         if bregs:  # Boolean registers: each step one of s, 1 - s, 0, 1 (straight-through)
             self.W_bs = nn.Linear(d, 4 * bregs)
             self.W_br = nn.Linear(bregs, d, bias=False)
+        self.aregs = dict(aregs or {})
+        self.W_as = nn.ModuleDict({str(p): nn.Linear(d, n * p * p) for p, n in self.aregs.items()})
+        self.W_ar = nn.ModuleDict({str(p): nn.Linear(n * p, d, bias=False) for p, n in self.aregs.items()})
         self.ln = nn.LayerNorm(d)
         self.cw, dv = conv, dv or d
         self.conv = nn.Conv1d(d, d, conv, groups=d) if conv > 1 else None  # fed the last cw-1 first
@@ -129,6 +147,9 @@ class Lobe(nn.Module):
         self.W_m = nn.ModuleDict(
             {m: nn.Linear(fdv, d, bias=False) for m in self.modes} if hash else {}
         )
+        self.agree = agree
+        if agree and hash:  # each memory's read gated by its agreement with the others', 1 at the start
+            self.W_ag = nn.Parameter(torch.zeros(2, self.fast_heads))
         self.write = write if hash else 0
         if self.write:  # zero: rho = 2 sigmoid(0) = 1, the coupled rule, at the start
             self.W_w = nn.ModuleDict({m: nn.Linear(d, fdv) for m in self.modes})
@@ -183,6 +204,8 @@ class Lobe(nn.Module):
             uw = uw.view(B // H, T, H, -1).transpose(1, 2).reshape(B, T, -1)
         beta = self.beta_max * torch.sigmoid(z)
         F0, n0 = (st[0], st[1]) if st else (None, None)
+        if isinstance(F0, torch.Tensor) and F0.shape[1] < N:  # grown since the last call
+            F0 = F0.repeat_interleave(N // F0.shape[1], 1)
         gpu = (not self.usage or self.forget) and fv.is_cuda and fv.dtype == torch.float32
         int8 = gpu and self.state_bits == 8 and st is not None and not torch.is_grad_enabled()
         if isinstance(F0, tuple) and not int8:  # int8 rows and their scales, read in fp32
@@ -229,6 +252,22 @@ class Lobe(nn.Module):
             R = R.view(B // H, H, T, -1).transpose(1, 2).reshape(B // H, T, -1)
         return R, u, new
 
+    def split(self, x, fi, fv):
+        """Unit u after g splits is u 2^g + the bits of its g planes, the first split's highest: a
+        split doubles F's rows (each child its parent's row), and contexts sharing a unit stay
+        together in proportion to the angle between their key projections."""
+        z = full(self.W_f.shared(x))  # (B, T, r)
+        H, N = self.fast_heads, self.W_f.out_features
+        if getattr(self, "_planes", None) is None:  # fixed random planes, up to 8 splits
+            g = torch.Generator(device="cpu").manual_seed(1234)
+            self._planes = torch.randn(8, H, N, z.shape[-1], generator=g).to(z)
+        idx = fi if H > 1 else fi[..., None, :]  # (B, T, H, k)
+        child, hh = idx << self.grown, torch.arange(H, device=z.device)[:, None]
+        for lvl in range(self.grown):
+            bit = (self._planes[lvl][hh, idx] * z[:, :, None, None, :]).sum(-1) > 0
+            child = child + (bit.long() << (self.grown - 1 - lvl))
+        return (child if H > 1 else child[..., 0, :]), fv
+
     def forward(self, h, state=None):
         """state: one entry a compartment, then (the convolution's last inputs, ring phases,
         quaternions)."""
@@ -254,16 +293,28 @@ class Lobe(nn.Module):
             c = c.square() if self.square else c
         out = self.slow(c)
         f = q = Nf = None
-        if nm and self.hash:
+        if nm and self.hash and self.grown:  # each unit's child by its splits' planes
+            f = self.split(x, *self.W_f.code(x, self.fast_k))
+            Nf, q = self.W_f.out_features << self.grown, None
+        elif nm and self.hash:
             f = (ci if self.W_f is None else self.W_f.code(x, self.fast_k)
                  if isinstance(self.W_f, ProductKey) else code(self.W_f(x), self.fast_k, bits=self.bits))
             Nf = self.N if self.W_f is None else self.W_f.out_features
             q = None if self.W_q is None else code(self.W_q(x), self.fast_k)
+        if self.grown != getattr(self, "_level", 0) and state and getattr(self, "_x_last", None) is not None:
+            li, lv = self.split(self._x_last, *self.W_f.code(self._x_last, self.fast_k))  # the last key, regrown
+            Bh = li.shape[0] * self.fast_heads
+            state = [(state[0][0], state[0][1], (li.transpose(1, 2).reshape(Bh, 1, -1),
+                                                 lv.transpose(1, 2).reshape(Bh, 1, -1))), *state[1:]]  # fmt: skip
+        if isinstance(self.W_f, ProductKey) and state is not None:  # for a split's regrown first key
+            self._x_last, self._level = x[:, -1:].detach(), self.grown
         news, latch = [], None
         for i, mode in enumerate(self.modes):
             R, u, nw = self.compartment(
                 mode, f, q, Nf, x, None if state is None else (state[i] if state else ())
             )
+            if self.agree and R.dim():
+                R = agree(R, self.W_m[mode].weight, self.W_ag, self.fast_heads)
             if self.latch and i == 0:
                 g, u = torch.sigmoid(full(self.W_g(x))), full(u)
                 sl = lscan(1 - g, g * u, state[nm + 1] if state else None)
@@ -312,7 +363,18 @@ class Lobe(nn.Module):
             sreg = lscan(a, b, b0)
             b_last = sreg[:, -1]
             out = out + self.W_br(2 * sreg - 1)
-        tail_state = (xin[:, xin.shape[1] - lag :], phi_last, q_last, b_last)
+        a_last = {}
+        for p, n in self.aregs.items():  # x_t = M_t x_{t-1}, M_t the one-hot state's map s -> a s + b
+            pi = torch.softmax(full(self.W_as[str(p)](x)).view(B, T, n, p * p), -1)
+            ops = _affine(p).to(pi)
+            soft = torch.einsum("btno,oij->btnij", pi, ops)
+            M = ops[pi.argmax(-1)] + (soft - soft.detach())  # exactly the chosen map, the soft's gradient
+            a0 = state[nm][4].get(p) if state and len(state[nm]) > 4 else None
+            xs = mscan(M, F.one_hot(torch.zeros(B, n, dtype=torch.long, device=x.device), p).to(M)
+                       if a0 is None else a0)  # fmt: skip
+            a_last[p] = xs[:, -1]
+            out = out + self.W_ar[str(p)](xs.flatten(2))
+        tail_state = (xin[:, xin.shape[1] - lag :], phi_last, q_last, b_last, a_last)
         if state is None:
             return h + out, None
         return h + out, (*news[:nm], tail_state, *news[nm:])
@@ -372,6 +434,21 @@ _ROT = _ROT.view(16, 9)
 
 
 _BOOL = torch.tensor([[1.0, 0.0], [-1.0, 1.0], [0.0, 0.0], [0.0, 1.0]])  # keep, flip, clear, set
+
+
+def _affine(p):
+    """The p^2 maps s -> a s + b mod p as one-hot matrices (p^2, p, p): M[i, j] = [i = a j + b]."""
+    a, b, j = torch.meshgrid(torch.arange(p), torch.arange(p), torch.arange(p), indexing="ij")
+    return F.one_hot((a * j + b) % p, p).permute(0, 1, 3, 2).reshape(p * p, p, p).float()
+
+
+def mscan(M, x0):
+    """x_t = M_t x_{t-1} for M (B, T, n, p, p) and x0 (B, n, p), by doubling: (B, T, n, p)."""
+    T, k = M.shape[1], 1
+    while k < T:
+        M = torch.cat([M[:, :k], M[:, k:] @ M[:, :-k]], 1)
+        k *= 2
+    return (M @ x0[:, None, :, :, None])[..., 0]
 
 
 def _icosians():
@@ -530,6 +607,151 @@ class GatedDeltaNet(nn.Module):
         return h, (None if state is None else (S, zin[:, zin.shape[1] - lag :]))
 
 
+@torch.autocast("cuda", enabled=False)
+def dplr(r, w, p, q, k, v, S0, C=16):
+    """S_t = (diag(w_t) + p_t q_t^T) S_{t-1} + k_t v_t^T, y_t = S_t^T r_t: RWKV-7's and Sparse Delta
+    Memory's transition, diagonal plus rank one. r, w, p, q, k (B, H, T, K), v (B, H, T, V), S0
+    (B, H, K, V) or None. In chunks of C with G the decay's cumulative log in the chunk (each step's
+    clamped at -5, so e^-G stays in fp32): u_i = q_i^T S_{i-1} solves (I - A) u = Q' S0 + B v with
+    A_ij = q'_i . p'_j, B_ij = q'_i . k'_j (j < i), q' = q e^G_{i-1}, p' = p e^-G_j, k' = k e^-G_j.
+    Returns the reads (B, H, T, V) and the last S."""
+    B, H, T, K = k.shape
+    n = -(-T // C)
+    lw = torch.log(full(w)).clamp_min(-5.0)
+    r, p, q, k, v = (full(t) for t in (r, p, q, k, v))
+    if n * C != T:  # padded steps keep S: no decay, no write
+        r, p, q, k, v, lw = (F.pad(t, (0, 0, 0, n * C - T)) for t in (r, p, q, k, v, lw))
+    r, p, q, k, v, lw = (t.view(B, H, n, C, -1) for t in (r, p, q, k, v, lw))
+    G = lw.cumsum(3)
+    qt, rt = q * (G - lw).exp(), r * G.exp()
+    pt, kt = p * (-G).exp(), k * (-G).exp()
+    low, eye = torch.ones(C, C, dtype=torch.bool, device=k.device).tril(-1), torch.eye(C, device=k.device)
+    Aqp, Aqk = (qt @ pt.mT).masked_fill(~low, 0), (qt @ kt.mT).masked_fill(~low, 0)
+    Arp, Ark = (rt @ pt.mT).tril(), (rt @ kt.mT).tril()
+    M = eye - Aqp
+    S = k.new_zeros(B, H, K, v.shape[-1]) if S0 is None else full(S0)
+    out = []
+    for c in range(n):
+        Uc = torch.linalg.solve_triangular(M[:, :, c], qt[:, :, c] @ S + Aqk[:, :, c] @ v[:, :, c],
+                                           upper=False, unitriangular=True)  # fmt: skip
+        out.append(rt[:, :, c] @ S + Arp[:, :, c] @ Uc + Ark[:, :, c] @ v[:, :, c])
+        e = (G[:, :, c, -1:] - G[:, :, c]).exp()  # e^(G_C - G_j)
+        S = G[:, :, c, -1, :, None].exp() * S + (p[:, :, c] * e).mT @ Uc + (k[:, :, c] * e).mT @ v[:, :, c]
+    return torch.cat(out, 2)[:, :, :T], S
+
+
+class LoRA(nn.Module):
+    def __init__(self, d, r, act=torch.tanh):
+        super().__init__()
+        self.a, self.b, self.act = nn.Linear(d, r, bias=False), nn.Linear(r, d), act
+        nn.init.zeros_(self.b.weight)
+
+    def forward(self, x):
+        return self.b(self.act(self.a(x)))
+
+
+class RWKV7(nn.Module):
+    """RWKV-7 (Peng et al. 2025, the paper's pseudocode): token shift, decay and in-context rate by
+    LoRA, the generalized delta rule over heads of 32 (`dplr`), value residual from layer 0, group
+    norm, the bonus r.k v, a gate, then the squared-rectifier channel mix (3d wide for the
+    transformer block's parameters). state: (S, the time and channel mixes' last inputs)."""
+
+    def __init__(self, d, head=None, hidden=3, shared=None):
+        super().__init__()
+        head = head or min(64, d // 4)
+        self.H, self.N = d // head, head
+        self.shared = shared if shared is not None else {}
+        first = self.shared.setdefault("first", self) is self  # layer 0 makes v0 and mixes none in
+        self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.mu = nn.Parameter(torch.full((6, d), 0.5))  # r, decay, k, v, iclr, gate
+        self.W_r, self.W_k, self.W_v, self.W_o = (nn.Linear(d, d, bias=False) for _ in range(4))
+        lo = max(8, d // 4)
+        self.decay, self.iclr = LoRA(d, lo), LoRA(d, lo, nn.Identity())
+        self.nu = None if first else LoRA(d, max(8, d // 8), nn.Identity())
+        self.gate = LoRA(d, max(8, d // 2), torch.sigmoid)
+        with torch.no_grad():
+            self.decay.b.bias.copy_(torch.linspace(-6, 2, d))  # time constants spread over the channels
+            if self.nu:
+                self.nu.b.bias.fill_(-1.0)
+        self.xi, self.alpha = nn.Parameter(torch.ones(d)), nn.Parameter(torch.zeros(d))
+        self.rho = nn.Parameter(torch.zeros(d))
+        self.gn = nn.GroupNorm(self.H, d, eps=self.H * 1e-5)
+        self.mu_c = nn.Parameter(torch.full((d,), 0.5))
+        self.ffn_k, self.ffn_v = nn.Linear(d, hidden * d, bias=False), nn.Linear(hidden * d, d, bias=False)
+
+    def forward(self, h, state=None):
+        B, T, d = h.shape
+        H, N = self.H, self.N
+        x = self.ln1(h)
+        prev = state[1] if state else x.new_zeros(B, 1, d)
+        xs = torch.cat([prev, x[:, :-1]], 1)
+        xr, xd, xk, xv, xa, xg = (torch.lerp(x, xs, m) for m in self.mu)
+        r, k, vp = self.W_r(xr), self.W_k(xk), self.W_v(xv)
+        if self.nu is None:
+            v = self.shared["v0"] = vp
+        else:
+            v = torch.lerp(vp, self.shared["v0"], torch.sigmoid(self.nu(xv)))
+        iclr = torch.sigmoid(self.iclr(xa))
+        w = torch.exp(-math.exp(-0.5) * torch.sigmoid(full(self.decay(xd))))
+        kk = F.normalize((k * self.xi).view(B, T, H, N), dim=-1).view(B, T, d)
+        kr = torch.lerp(k, k * iclr, self.alpha)
+        heads = lambda t: t.view(B, T, H, N).transpose(1, 2)  # noqa: E731
+        y, S = dplr(heads(r), heads(w), heads(-kk * iclr), heads(kk), heads(kr), heads(v),
+                    state[0] if state else None)  # fmt: skip
+        y = self.gn(y.transpose(1, 2).reshape(B * T, d)).view(B, T, d)
+        y = y + ((r * k * self.rho).view(B, T, H, N).sum(-1, keepdim=True) * v.view(B, T, H, N)).view(B, T, d)
+        h = h + self.W_o(y * self.gate(xg))
+        x2 = self.ln2(h)
+        prev2 = state[2] if state else x2.new_zeros(B, 1, d)
+        xc = torch.lerp(x2, torch.cat([prev2, x2[:, :-1]], 1), self.mu_c)
+        h = h + self.ffn_v(F.relu(self.ffn_k(xc)).square())
+        return h, (None if state is None else (S, x[:, -1:], x2[:, -1:]))
+
+
+class SDM(nn.Module):
+    """Sparse Delta Memory (Cabannes et al. 2026): Gated DeltaNet's mixer with the state an explicit
+    table of N = m^2 slots a head, written at the top W of product-keyed scores and read at the top R
+    of the query's; the forget gate decays only the written slots, then the delta rule; the read RMS-
+    normed and gated, then an MLP 4d wide (Gated DeltaNet's parameters). W = R = 32 (Gated DeltaNet's key
+    width here: equal state FLOPs); M_0 zero at equal parameters. Solved densely (`dplr`)."""
+
+    def __init__(self, d, heads=1, top=None, square=False):
+        super().__init__()
+        self.H, self.top = heads, top or d // 4  # Gated DeltaNet's key width a head here
+        self.m = d // 4 // heads  # 2 m = d_qk / H, d_qk = d / 2
+        self.dv = d // heads
+        self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.W_k, self.W_q = nn.Linear(d, 2 * self.m * heads), nn.Linear(d, 2 * self.m * heads)
+        self.W_v, self.gate, self.o = (nn.Linear(d, d, bias=False) for _ in range(3))
+        self.ab = nn.Linear(d, 2 * heads)
+        self.A_log = nn.Parameter(torch.empty(heads).uniform_(1, 16).log())
+        dt = torch.empty(heads).uniform_(math.log(1e-3), math.log(0.1)).exp()
+        self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))
+        self.norm = nn.RMSNorm(self.dv)
+        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), Square() if square else nn.GELU(), nn.Linear(4 * d, d))
+
+    def forward(self, h, state=None):
+        B, T, d = h.shape
+        H, m, N = self.H, self.m, self.m * self.m
+        x = self.ln1(h)
+        sk = full(self.W_k(x)).view(B, T, H, 2, m)
+        sq = full(self.W_q(x)).view(B, T, H, 2, m)
+        ki, kv = pk_code(sk[..., 0, :], sk[..., 1, :], self.top)  # (B, T, H, top)
+        ri, rv = pk_code(sq[..., 0, :], sq[..., 1, :], self.top)
+        a, b = full(self.ab(x)).view(B, T, 2, H).unbind(2)
+        la = -self.A_log.exp() * F.softplus(a + self.dt_bias)  # log alpha (B, T, H)
+        beta = torch.sigmoid(b)
+        to = lambda i, val: torch.zeros(B, T, H, N, device=x.device).scatter(-1, i, val).transpose(1, 2)  # noqa: E731
+        key, read = to(ki, kv), to(ri, rv)
+        w = to(ki, la[..., None].expand_as(kv)).exp()  # alpha on the written slots, 1 elsewhere
+        v = self.W_v(x).view(B, T, H, -1).transpose(1, 2)
+        bt = beta.transpose(1, 2)[..., None]
+        y, S = dplr(read, w, -key * bt * w, key, key * bt, v, state[0] if state else None)
+        y = self.norm(y.transpose(1, 2)).reshape(B, T, d) * F.silu(self.gate(x))
+        h = h + self.o(y)
+        return h + self.mlp(self.ln2(h)), (None if state is None else (S,))
+
+
 class Recurrent(nn.Module):
     """An LSTM layer on the residual stream, the usual recurrent agent's core."""
 
@@ -541,7 +763,32 @@ class Recurrent(nn.Module):
         return h + self.rnn(self.ln(h))[0], None
 
 
-KINDS = {"lobe": Lobe, "transformer": Block, "lstm": Recurrent, "gdn": GatedDeltaNet}
+KINDS = {"lobe": Lobe, "transformer": Block, "lstm": Recurrent, "gdn": GatedDeltaNet, "rwkv7": RWKV7, "sdm": SDM}
+
+
+class Lookup(torch.autograd.Function):
+    """W[x], its gradient a one-hot product in fp32: CUDA's embedding backward adds with atomics,
+    so repeats of a run would differ."""
+
+    @staticmethod
+    def forward(ctx, x, W):
+        ctx.save_for_backward(x)
+        ctx.V = W.shape[0]
+        return W[x]
+
+    @staticmethod
+    def backward(ctx, g):
+        (x,) = ctx.saved_tensors
+        tf32 = torch.backends.cuda.matmul.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        dW = F.one_hot(x.flatten(), ctx.V).to(g.dtype).T @ g.flatten(0, -2)
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+        return None, dW
+
+
+class Embedding(nn.Embedding):
+    def forward(self, x):
+        return Lookup.apply(x, self.weight)
 
 
 class Net(nn.Module):
@@ -552,8 +799,10 @@ class Net(nn.Module):
                  hash_from=0, **kw):  # fmt: skip
         super().__init__()
         self.bidir, self.last = bidir, last
-        self.embed = nn.Embedding(inp, d) if tokens else nn.Linear(inp, d)
-        self.layers = nn.ModuleList([KINDS[kind](d, **kw, **({"hash": False} if i < hash_from else {}))
+        self.embed = Embedding(inp, d) if tokens else nn.Linear(inp, d)
+        shared = {}  # RWKV-7's value residual: layer 0's values
+        self.layers = nn.ModuleList([KINDS[kind](d, **kw, **({"hash": False} if i < hash_from else {}),
+                                                 **({"shared": shared} if kind == "rwkv7" else {}))
                                      for i in range(layers)])  # fmt: skip
         self.ln, self.head = nn.LayerNorm(d), nn.Linear(d, out)
 

@@ -57,6 +57,8 @@ LEARNERS = {
     "lobe-text": {"modes": ("predict",), "fast_N": 256, "fast_k": 8, "rings": 0},
     "lobe-text-f1024": {"modes": ("predict",), "fast_N": 1024, "fast_k": 8, "rings": 0},
     "lobe2": {"N": 192, "fast_N": 128, "fast_k": 8, "raw": True, "latch": True, "forget": 0.99},
+    "lobe2-norings": {"N": 192, "fast_N": 128, "fast_k": 8, "raw": True, "latch": True, "forget": 0.99,
+                      "rings": 0},
     "lobe2-icos": {
         "N": 192,
         "fast_N": 128,
@@ -286,7 +288,7 @@ class Compose:
             mul = [[els.index(tuple(a[b[i]] for i in range(3))) for b in els] for a in els]
             self.mul, self.q = torch.tensor(mul, device=DEV), 6
         else:
-            self.q = {"parity": 2, "mod5": 5}[name]
+            self.q = {"parity": 2, "mod5": 5, "mod7": 7}[name]
 
     def draw(self, B, T=64):
         x = torch.randint(self.q, (B, T), device=DEV)
@@ -468,7 +470,7 @@ def job(args):
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.manual_seed(seed)
     t0 = time.time()
-    if test in ("parity", "mod5", "s3"):
+    if test in ("parity", "mod5", "mod7", "s3"):
         t = Compose(test)
         net = fit(make(learner, t.q, t.q, True), t.draw, STEPS["compose"], bce=False)
     elif test == "combine":
