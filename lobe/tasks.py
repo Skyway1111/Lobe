@@ -59,10 +59,13 @@ FLAGS = {
     "mean": {"mean": True},
     "forget": {"usage": True, "forget": 0.99},
     "breg16": {"bregs": 16},
+    "wgate": {"write": True},  # the fast compartment's write rate apart from its erase rate
+    "pk16": {"pk": 16},  # the fast code addressed by product keys (with f256)
+    "pk32": {"pk": 32},  # (with f1024)
     "adamw": {"adamw": True},  # a training option: AdamW on every parameter, not Muon
 }
 FLAGS |= {
-    f"n{n}": {"N": n} for n in (128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 1024, 2048, 4096)
+    f"n{n}": {"N": n} for n in (128, 160, 192, 224, 256, 320, 384, 416, 448, 464, 496, 504, 512, 576, 1024, 2048, 4096)
 }  # the slow code's width
 FLAGS |= {
     f"f{n}": {"fast_N": n} for n in (128, 256, 512, 1024, 2048, 4096)

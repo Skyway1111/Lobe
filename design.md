@@ -268,7 +268,13 @@ Gated DeltaNet (`gdn`) is fla-org's layer in plain torch, chunked: q, k and v th
 convolution and SiLU, unit keys, Mamba-2's decay, the read normed and gated, an MLP 3.5d wide for
 equal parameters. At 2 heads (`heads2`) its rates read 1.911 (3e-3), 1.881 (6e-3), 1.876
 (1.2e-2) and 1.880 (2.4e-2) carried; 1 head, 70,144 values carried (the Lobe's state), 1.903;
-4 heads, the default, 1.865. The conv transformer
+4 heads, the default, 1.865. At the Lobe's state under Muon, one head 128 wide (70,144 values,
+equal parameters) reads 1.983-1.984 reset and 1.864-1.871 carried against 4 heads' 1.905 and
+1.836: more state widens its carried gain (0.119 against 0.069), and one decay and rate for the
+whole state costs more in-window (0.078). Gated DeltaNet-2's separate erase and write gates
+(arXiv:2605.22791, its decay kept a scalar a head) do decouple (the per-token correlation of
+their means is -0.36 to 0.22) and help when added (1.891 and 1.826, 999k parameters), but cost
+more than the MLP width that pays for them (2.5d: 1.913 and 1.849). The conv transformer
 read 1.843 at 6e-3 and 1.844 at 1.6e-2; squared rectifiers in its MLP cost it 0.027 (1.829).
 Given 2,048 bytes of context at equal bytes a step (batch 8), the length a carried Lobe stream
 trains on, it reads 1.797 (1.2e-2) and 1.804 (6e-3) in 2,048-byte windows: attending further
@@ -308,6 +314,31 @@ nothing measurable: the Lobe reads 1.758/1.596, 1.753/1.590 and 1.750/1.587 at 6
 rarest tenth of fast units' rows travel 0.82-0.94 of the commonest tenth's distance from
 initialization under Muon and 0.90-0.99 under NorMuon, and those units carry 3% of the fast
 code's reads either way. The Lobe's rate under Muon is flat from 1.2e-2 to 2.4e-2.
+
+**The fast memory, under Muon.** Three seeds at equal parameters against 1.751-1.758 reset and
+1.589-1.594 carried. A write's disturbance to another key's read is a (rho u - F k)(k_t . f_s):
+a write gate scales the useful change and the disturbance together, so only the code, its
+overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
+
+- Product keys (`pk`, Lample 2019): fast unit (i, j) of an m x m grid scored a_i + b_j from two
+  m-wide projections, 2md weights in place of m^2 d. At N_f 256 the code is worse per unit: 1.775
+  and 1.613 with the 57,792 freed parameters spent on the slow code (504), 1.785 and 1.627
+  without; its keys overlap the past reads more (1.36 and 1.64 in layers 2 and 3, against 1.29
+  and 1.52) and it writes more weakly (erase rate 0.32 against 0.36). Its units are nearly free,
+  so equal parameters buy 1,024 (32 x 32, slow code 496): 1.749-1.750 and 1.569-1.570, carried
+  0.023 better and reset 0.005. Why: the overlap halves (0.67 and 0.74), and with half the
+  interference the memory writes harder (erase rate 0.52 and 0.38) with twice the useful change
+  a |u - F k|. The step is 3.5% slower (benchmarks.md); the carried state is 3.9 times larger,
+  263k values, Transformer-XL's at cache 256.
+- The write rate apart from the erase rate, F += beta (rho * u - F k) k^T with rho in (0, 2) a
+  value channel (`wgate`, slow code 416): carried 0.005 better on each seed (1.583-1.589), reset
+  unchanged. One ratio a step does nothing (1.753 and 1.590): it saturates near its bound (mean
+  1.8) and rises with the erase rate (correlation 0.51), a gain W_m absorbs. A channel's mean
+  ratio falls where W_m reads it most (correlation -0.63 and -0.52) and is unrelated to the
+  latch's read, so on average it is a redundant scale; a learned constant ratio a channel gains
+  nothing (1.753-1.757 and 1.590-1.596). The gain is the ratio's dependence on the input: which
+  channels a step writes.
+- Both: 1.748-1.753 and 1.563-1.568 (slow code 464), 0.026 carried better, about the sum.
 
 Representative sparse-path learning curves at equal steps:
 
@@ -355,8 +386,8 @@ Seed 0 of the dense squared layer, 1.778 reset and 1.617 carried at 1.2e-2: 1.77
 1.6e-2; the convolution 8 wide, 1.782 and 1.620. The fast code 512 wide, 1.774 and 1.603 (893k
 parameters), 1,024 wide 1.770 and 1.593 (1,025k): capacity pays carried. At equal parameters, the
 slow code narrowed to pay for W_f, 1.784 and 1.613 (512, slow 384) and 1.811 and 1.631 (1,024,
-slow 256): W_f's parameters cost the slow code what the capacity gains, so a fast code that widens
-without them (a factored or product key) is the open test. Untried: weight decay, warmup and
+slow 256): W_f's parameters cost the slow code what the capacity gains; product keys widen it
+without them (below, under Muon). Untried: weight decay, warmup and
 batch for either model; a fast compartment in more layers of a deeper stack.
 
 **Learning after training.** A validation passage, 4 others (1,024 bytes), the passage again, 64
@@ -596,20 +627,15 @@ stays in the section each item names.
 
 **Next, in order.**
 
-1. Gated DeltaNet at the Lobe's state under Muon: the carried comparison so far gives it a third
-   of the Lobe's state.
-2. Separate erase and write gates on F (Gated DeltaNet-2), the write/erase ratio bounded (an
-   erase rate near 0 under a positive write rate accumulates without bound), with the
-   disturbance a write causes to unrelated reads measured; Gated DeltaNet becomes Gated
-   DeltaNet-2 beside it.
-3. A fast code addressed by a product of two small codes, at N_f 256 first, then the freed
-   parameters spent (section 5's trials).
-4. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
+1. The fast code's size against its state: 1,024 product-keyed units read 0.023 better carried
+   at 3.9 times the carried state (section 5). The tests are 512 units (16 x 32) and 1,024 with
+   F's values narrower than the latch's, at today's state.
+2. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
    share (section 5); consolidation's null (section 6).
-5. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3
+3. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3
    (a nonzero) S3, with a = 1 a count mod p; the test for counts mod 7 (section 10).
-6. Growth when a code fills (section 10's last item).
-7. Stage 5's scaling points, every model on the adopted optimizer, with variance-controlled
+4. Growth when a code fills (section 10's last item).
+5. Stage 5's scaling points, every model on the adopted optimizer, with variance-controlled
    sampling of weight-gradient terms at d 512 and up (an outside review measured the share kept
    at fixed variance falling from 86% at initialization to 55-65% trained; not yet replicated).
 
@@ -694,5 +720,6 @@ al. 2024, arXiv:2411.12537. Dai et al. 2019, Transformer-XL, arXiv:1901.02860. M
 synthetic gradients, arXiv:1608.05343. Zeng et al. 2019, OWM, Nat. Mach. Intell. 1:364. Mahoney,
 enwik8, mattmahoney.net/dc/textdata. Cabannes et al. 2026, Sparse Delta Memory, arXiv:2607.07386.
 Siems et al. 2025, DeltaProduct, arXiv:2502.10297.
-So et al. 2021, Primer, [arXiv:2109.08668](https://arxiv.org/abs/2109.08668). Gülbahar et al. 2026, Noise,
+So et al. 2021, Primer, [arXiv:2109.08668](https://arxiv.org/abs/2109.08668). Gated DeltaNet-2,
+arXiv:2605.22791. Gülbahar et al. 2026, Noise,
 github.com/qlabs-eng/noise.

@@ -30,6 +30,18 @@ def code(a: torch.Tensor, k: int, norm: bool = True, bits: int = 32):
     return idx, v / (v.norm(dim=-1, keepdim=True) + 1e-6) if norm else v
 
 
+class ProductKey(nn.Module):
+    """Scores for m x m units from two m-wide projections, unit (i, j) scored a_i + b_j (product
+    keys, Lample 2019): 2 m d weights in place of m^2 d."""
+
+    def __init__(self, d, m):
+        super().__init__()
+        self.a, self.b, self.out_features = nn.Linear(d, m), nn.Linear(d, m), m * m
+
+    def forward(self, x):
+        return (self.a(x)[..., :, None] + self.b(x)[..., None, :]).flatten(-2)
+
+
 def dense(idx, v, N):
     return v.new_zeros(*v.shape[:-1], N).scatter_(-1, idx, v)
 
@@ -42,12 +54,15 @@ class Lobe(nn.Module):
     codes). latch: a gated integrator beside the compartments, with read gates on it and on the
     fast read. hash False: no fast compartment (the latch alone). exact: quaternion rings snap to
     2I. bits: the codes' selection resolution. forget: use counts, forgotten at that rate, divide
-    the write vector. bregs: Boolean registers. square: square the slow code's activations."""
+    the write vector. bregs: Boolean registers. square: square the slow code's activations.
+    write: the write rate apart from the erase rate, a ratio a value channel, F += beta (rho * u -
+    F k) k^T with rho in (0, 2), 1 at the start. pk: the fast code's units
+    addressed as a pk x pk grid (`ProductKey`)."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
                  conv=4, raw=False, latch=False, hash=True, exact=False, bits=32, forget=None,
-                 bregs=0, square=False):  # fmt: skip
+                 bregs=0, square=False, write=0, pk=0):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
@@ -67,7 +82,9 @@ class Lobe(nn.Module):
         self.conv = nn.Conv1d(d, d, conv, groups=d) if conv > 1 else None  # fed the last cw-1 first
         self.W_e = nn.Linear(d, self.N)
         self.slow = nn.Linear(self.N, d, bias=False)
-        self.W_f = nn.Linear(d, fast_N) if fast_N and hash else None
+        if pk:
+            assert pk * pk == fast_N, "pk addresses a pk x pk grid of fast units"
+        self.W_f = (ProductKey(d, pk) if pk else nn.Linear(d, fast_N)) if fast_N and hash else None
         if latch:  # s_t = (1 - g_t) s_{t-1} + g_t u_t of the first compartment's values, a gate
             # per value, read through its own map; a scalar read gate on it and on the fast read
             self.W_g, self.W_o = nn.Linear(d, dv), nn.Linear(d, 2 if hash else 1)
@@ -81,6 +98,11 @@ class Lobe(nn.Module):
         self.W_m = nn.ModuleDict(
             {m: nn.Linear(dv, d, bias=False) for m in self.modes} if hash else {}
         )
+        self.write = write if hash else 0
+        if self.write:  # zero: rho = 2 sigmoid(0) = 1, the coupled rule, at the start
+            self.W_w = nn.ModuleDict({m: nn.Linear(d, dv) for m in self.modes})
+            for lin in self.W_w.values():
+                nn.init.zeros_(lin.weight), nn.init.zeros_(lin.bias)
         self.exact = exact  # quaternion rings snap to the binary icosahedral group
         if rings:
             self.W_th = nn.Linear(d, rings)
@@ -121,6 +143,7 @@ class Lobe(nn.Module):
             ki, kv = torch.cat([pi, fi[:, :-1]], 1), torch.cat([pv, fv[:, :-1]], 1)
             ri, rv = f
         beta = full(self.beta_max * torch.sigmoid(self.W_b[mode](x)))
+        uw = full(u) * (2 * torch.sigmoid(full(self.W_w[mode](x)))) if self.write else full(u)
         F0 = st[0] if st else None
         n0 = st[1] if st else None
         kh = None
@@ -131,7 +154,7 @@ class Lobe(nn.Module):
         if (not self.usage or self.forget) and fv.is_cuda and fv.dtype == torch.float32:
             if F0 is None:
                 F0 = fv.new_zeros(B, N, u.shape[-1])
-            R, Fm = sparse_delta(ki, kv, ri, rv, full(u), beta, F0, shift=mode == "predict", kh=kh)
+            R, Fm = sparse_delta(ki, kv, ri, rv, uw, beta, F0, shift=mode == "predict", kh=kh)
         else:
             key, read = dense(ki, kv, N), dense(ri, rv, N)
             if kh is not None:
@@ -150,7 +173,7 @@ class Lobe(nn.Module):
                 n0 = n0 + cum[:, -1]
             else:  # the key is L2-normalized, so khat = key / (key . key) is the key
                 khat = key
-            R, Fm = chunked(key, khat, read, u, beta, None if F0 is None else F0.transpose(1, 2),
+            R, Fm = chunked(key, khat, read, uw, beta, None if F0 is None else F0.transpose(1, 2),
                             self.chunk, st is not None, shifted=mode == "predict")  # fmt: skip
             Fm = None if Fm is None else Fm.transpose(1, 2)
         new = None if st is None else (Fm, n0, (fi[:, -1:], fv[:, -1:]))
@@ -381,29 +404,29 @@ class Block(nn.Module):
 
 
 @torch.autocast("cuda", enabled=False)
-def gated_delta(q, k, v, g, beta, S0, C):
-    """S_t = a_t S_{t-1} (I - beta_t k_t k_t^T) + beta_t v_t k_t^T, read S_t q_t; q, k, v (B, H, T,
-    D), g = log a_t and beta (B, H, T). In chunks of C with G the decay's cumulative log:
-    (I + diag(beta) A) delta = diag(beta) (v - e^G k S0), A_tj = e^(G_t - G_j) k_t . k_j for j < t.
-    S is (D_k, D_v). Returns the reads and the last S."""
+def gated_delta(q, k, v, g, kb, S0, C):
+    """S_t = (I - k_t kb_t^T) a_t S_{t-1} + k_t v_t^T, read S_t q_t (Gated Delta Rule-2, Gated
+    DeltaNet-2's: kb the key weighted by the erase gate, v the value by the write gate; Gated
+    DeltaNet's rule is kb = beta k with v scaled by beta). q, k, kb, v (B, H, T, D), g = log a_t
+    (B, H, T). In chunks of C with G the decay's cumulative log: (I + A) delta = v - e^G kb S0,
+    A_tj = e^(G_t - G_j) kb_t . k_j for j < t. S is (D_k, D_v). Returns the reads and the last S."""
     B, H, T, D = k.shape
     n = -(-T // C)
-    if n * C != T:  # zero keys and rates write nothing; zero log decay keeps S
-        q, k, v = (F.pad(t, (0, 0, 0, n * C - T)) for t in (q, k, v))
-        g, beta = (F.pad(t, (0, n * C - T)) for t in (g, beta))
-    q, k, v = (full(t).view(B, H, n, C, -1) for t in (q, k, v))
-    G, beta = full(g).view(B, H, n, C).cumsum(-1), full(beta).view(B, H, n, C, 1)
+    if n * C != T:  # zero keys and values write nothing; zero log decay keeps S
+        q, k, kb, v = (F.pad(t, (0, 0, 0, n * C - T)) for t in (q, k, kb, v))
+        g = F.pad(g, (0, n * C - T))
+    q, k, kb, v = (full(t).view(B, H, n, C, -1) for t in (q, k, kb, v))
+    G = full(g).view(B, H, n, C).cumsum(-1)
     low = torch.ones(C, C, dtype=torch.bool, device=k.device).tril()
     W = (G[..., :, None] - G[..., None, :]).masked_fill(~low, -math.inf).exp()  # e^(G_t - G_j)
-    A = (k @ k.transpose(-1, -2) * W).tril(-1)
+    A = (kb @ k.transpose(-1, -2) * W).tril(-1)
     QK = q @ k.transpose(-1, -2) * W
-    M = torch.eye(C, device=k.device) + beta * A
+    M = torch.eye(C, device=k.device) + A
     S, out = (k.new_zeros(B, H, D, v.shape[-1]) if S0 is None else S0), []
     for c in range(n):
         e = G[:, :, c, :, None].exp()
         delta = torch.linalg.solve_triangular(
-            M[:, :, c], beta[:, :, c] * (v[:, :, c] - e * (k[:, :, c] @ S)), upper=False,
-            unitriangular=True)  # fmt: skip
+            M[:, :, c], v[:, :, c] - e * (kb[:, :, c] @ S), upper=False, unitriangular=True)
         out.append(e * (q[:, :, c] @ S) + QK[:, :, c] @ delta)
         last = G[:, :, c, -1:]
         S = last[..., None].exp() * S + ((last - G[:, :, c]).exp()[..., None] * k[:, :, c]).transpose(
@@ -420,6 +443,7 @@ class GatedDeltaNet(nn.Module):
     def __init__(self, d, heads=4, conv=4, square=False, chunk=64):
         super().__init__()
         self.h, self.cw, self.C = heads, conv, chunk
+        wide = 7 * d // 2
         self.ln1, self.ln2 = nn.LayerNorm(d), nn.LayerNorm(d)
         self.qkv = nn.Linear(d, 3 * d, bias=False)
         self.conv = nn.Conv1d(3 * d, 3 * d, conv, groups=3 * d, bias=False)
@@ -429,8 +453,8 @@ class GatedDeltaNet(nn.Module):
         self.dt_bias = nn.Parameter(dt + torch.log(-torch.expm1(-dt)))  # softplus^-1(dt)
         self.norm = nn.RMSNorm(d // heads)
         self.gate, self.o = nn.Linear(d, d, bias=False), nn.Linear(d, d, bias=False)
-        self.mlp = nn.Sequential(nn.Linear(d, 7 * d // 2), Square() if square else nn.GELU(),
-                                 nn.Linear(7 * d // 2, d))  # fmt: skip
+        self.mlp = nn.Sequential(nn.Linear(d, wide), Square() if square else nn.GELU(),
+                                 nn.Linear(wide, d))  # fmt: skip
 
     def forward(self, h, state=None):
         B, T, d = h.shape
@@ -442,7 +466,8 @@ class GatedDeltaNet(nn.Module):
         q, k, v = z.view(B, T, 3, H, d // H).permute(2, 0, 3, 1, 4)
         a, b = full(self.ab(x)).view(B, T, 2, H).permute(2, 0, 3, 1)
         g = -self.A_log.exp()[:, None] * F.softplus(a + self.dt_bias[:, None])
-        o, S = gated_delta(F.normalize(q, dim=-1), F.normalize(k, dim=-1), v, g, torch.sigmoid(b),
+        k, beta = F.normalize(k, dim=-1), torch.sigmoid(b)[..., None]
+        o, S = gated_delta(F.normalize(q, dim=-1), k, beta * v, g, beta * k,
                            state[0] if state else None, self.C)  # fmt: skip
         o = self.norm(o.to(x.dtype)).transpose(1, 2).reshape(B, T, d) * F.silu(self.gate(x))
         h = h + self.o(o)

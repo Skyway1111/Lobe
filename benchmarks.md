@@ -15,6 +15,7 @@ with no concurrent training jobs:
 | sparse delta rule, one layer, forward and backward (`sparse_delta`, Triton) | 0.42 ms | the chunked solve 1.76 ms |
 | linear scan `lscan`, 64 x 256 x 128, forward and backward | 0.49 ms | |
 | top k 28 of 448 over 64 x 256 rows (`top`, any N) | 0.122 ms; 16-bit 0.076 ms | `torch.topk` 0.456 ms |
+| text Lobe step, eager, carried, Muon: fast code 256 against 1,024 product-keyed units (equal parameters) | 11.35 ms against 11.75 | |
 | optimizer step, the text Lobe: Muon on 24 hidden matrices (3 shape batches), its step one CUDA graph | 0.61 ms (1.96 uncaptured; torch's per-matrix Muon about 18, inferred from the earlier trial's wall) | fused AdamW on the other 43: 0.125 ms; AdamW on all, foreach 0.55, fused 0.16 |
 | quaternion prefix product, 64 x 256 x 8, forward and backward | 0.36 ms (Triton scan, closed-form gradient) | 13.65 ms as torch doubling steps |
 | `structure` parity, mod 5, S3; one learner x 3 seeds, 3 workers | 2.1 min | |
