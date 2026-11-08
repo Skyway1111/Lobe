@@ -59,6 +59,7 @@ FLAGS = {
     "mean": {"mean": True},
     "forget": {"usage": True, "forget": 0.99},
     "breg16": {"bregs": 16},
+    "adamw": {"adamw": True},  # a training option: AdamW on every parameter, not Muon
 }
 FLAGS |= {
     f"n{n}": {"N": n} for n in (128, 160, 192, 224, 256, 320, 384, 448, 512, 576, 1024, 2048, 4096)
@@ -89,6 +90,73 @@ def variant(name):
 
 def detach(states):
     return tree_map(lambda t: t.detach() if isinstance(t, torch.Tensor) else t, states)
+
+
+# ------------------------------------------------------------------ optimizers
+@torch.compile
+def orthogonal(G, m, mu: float):
+    """Nesterov momentum, then Newton-Schulz to the nearest semi-orthogonal matrix (Jordan's
+    quintic, 5 steps) for a batch of wide matrices; the RMS scaled to AdamW's (0.2 sqrt(width))."""
+    m.lerp_(G, 1 - mu)
+    X = G.lerp(m, mu)
+    X = X / (X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+    for _ in range(5):
+        A = X @ X.mT
+        X = 3.4445 * X + (-4.7750 * A + 2.0315 * A @ A) @ X
+    return X * (0.2 * X.shape[-1] ** 0.5)
+
+
+class Muon(torch.optim.Optimizer):
+    """Muon (Jordan 2024) on 2-D weights: matrices of one shape, the tall ones transposed, step as
+    one compiled batch, and from the third call the whole step replays as one CUDA graph (gradients
+    zeroed in place, so the graph reads them where they are; the rate a device scalar). Decoupled
+    weight decay; the learning rate is AdamW's."""
+
+    def __init__(self, params, lr, weight_decay=0.05, momentum=0.95):
+        super().__init__(params, {"lr": lr, "weight_decay": weight_decay, "momentum": momentum})
+        same = {}
+        for p in self.param_groups[0]["params"]:
+            same.setdefault((min(p.shape), max(p.shape)), []).append(p)
+        self.batches = [(ps, ps[0].new_zeros(len(ps), *k)) for k, ps in same.items()]
+        self.rate, self.graph, self.calls = self.batches[0][1].new_zeros(()), None, 0
+
+    def zero_grad(self, set_to_none=False):
+        grads = [p.grad for ps, _ in self.batches for p in ps if p.grad is not None]
+        if grads:
+            torch._foreach_zero_(grads)
+
+    def update(self):
+        g = self.param_groups[0]
+        for ps, m in self.batches:
+            U = orthogonal(torch.stack([p.grad if p.shape[0] <= p.shape[1] else p.grad.T
+                                        for p in ps]), m, g["momentum"]) * self.rate  # fmt: skip
+            torch._foreach_mul_(ps, 1 - self.rate * g["weight_decay"])
+            torch._foreach_sub_(ps, [u if p.shape[0] <= p.shape[1] else u.T
+                                     for p, u in zip(ps, U, strict=True)])  # fmt: skip
+
+    @torch.no_grad()
+    def step(self):
+        self.rate.fill_(self.param_groups[0]["lr"])
+        self.calls += 1
+        if self.graph is not None:
+            self.graph.replay()
+        elif self.calls < 3 or not self.rate.is_cuda:
+            self.update()
+        else:
+            self.graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(self.graph):
+                self.update()
+            self.graph.replay()
+
+
+def optimizers(net, lr, muon=True):
+    """AdamW on everything, or Muon on the hidden matrices (2-D, both sides 16 or more, not the
+    byte embedding or head) and AdamW on the rest."""
+    mats = [p for n, p in net.named_parameters()
+            if muon and p.ndim == 2 and min(p.shape) >= 16 and not n.startswith(("embed", "head"))]
+    rest = [p for p in net.parameters() if all(p is not q for q in mats)]
+    adam = torch.optim.AdamW(rest, lr, weight_decay=0.05, fused=rest[0].is_cuda)
+    return [adam] + ([Muon(mats, lr)] if mats else [])
 
 
 # ------------------------------------------------------------------ text
@@ -125,13 +193,15 @@ def text(
     tr, va, V = corpus(data)
     for name in names:
         kind, kw, carry = variant(name)
+        muon = not kw.pop("adamw", False)
         torch.manual_seed(seed)
         net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
-        opt = torch.optim.AdamW(net.parameters(), lr, weight_decay=0.05)
+        opts = optimizers(net, lr, muon)
         g = torch.Generator(device=DEV).manual_seed(seed)
         t0, states, chunk, curve = time.time(), None, 0, []
         for s in range(steps):
-            cosine(opt, s, steps, lr)
+            for opt in opts:
+                cosine(opt, s, steps, lr)
             if chunk == 0:
                 i = torch.randint(0, len(tr) - chunks * T - 1, (batch,), device=DEV, generator=g)
                 states = [()] * layers if carry else None
@@ -145,10 +215,12 @@ def text(
                 o, new = net(x[:, :-1], states)
                 loss = F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten())
             states = detach(new)
-            opt.zero_grad()
+            for opt in opts:
+                opt.zero_grad()
             loss.backward()
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-            opt.step()
+            for opt in opts:
+                opt.step()
             if s == 50:
                 per = (time.time() - t0) / 51
                 print(

@@ -15,6 +15,10 @@ Speed: [benchmarks.md](benchmarks.md).
   it cannot be smaller or faster (a width halved, a precision lowered, a part removed, a step
   fused) and run the cheapest test that answers. A choice not yet tried stays listed as untried
   in design.md's trials.
+- Every result, null or positive, carries its mechanism: why it fails or works, checked by a
+  measurement that would have come out otherwise if the reason were wrong (a probe of the trained
+  model, an ablation, a statistic of its codes or updates), not a loss alone. A reason not yet
+  checked is written as a hypothesis, with the check that would decide it.
 - Ad hoc scripts go outside the repository.
 - All runs should have a timeout and have an estimated time of 10 minutes or less (unless otherwise specified why it should be longer)
 - All runs should have streaming/unbuffered output

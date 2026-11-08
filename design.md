@@ -9,9 +9,11 @@ dense squared slow code learns enwik8 to 1.620 bits a byte with memory carried a
 independent 256-byte windows, averaged over five seeds. The sparse rectified slow code at the same
 size reads 1.633 and 1.795. The tuned 859k transformer reads 1.895 in those windows and 1.802-1.809
 given the Lobe's width-4 causal convolution, which is most of the windowed lead. Tuned Gated
-DeltaNet reads 1.928 and 1.865 carried: the carried lead is the Lobe's sparse-keyed fast memory.
-At 12.6M parameters, d 512, one seed, the dense squared layer reads 1.605 reset and 1.445 carried
-against the conv transformer's 1.642 and Gated DeltaNet's 1.728 and 1.605. Bits are untested. This document holds the measured layer and what
+DeltaNet reads 1.928 and 1.865 carried (the carried lead, by hypothesis, is the Lobe's
+sparse-keyed fast memory). At 12.6M parameters, d 512, one seed, the dense squared layer reads
+1.605 reset and 1.445 carried against the conv transformer's 1.642 and Gated DeltaNet's 1.728 and
+1.605. These are AdamW numbers; with Muon on every model (section 5) the Lobe reads 1.751 and
+1.589 at 827k, the conv transformer 1.748, Gated DeltaNet 1.905 and 1.836. Bits are untested. This document holds the measured layer and what
 training builds in it (section 1), the two codes (section 2), the measurements, and the build order.
 The code: [architecture.md](architecture.md).
 
@@ -112,7 +114,7 @@ One seed reaches 1.00 on modulo 5, but only 0.997 parity, 0.989 S3 and 0.988 mod
 1,024. It is not included in the module. Smaller periods and learned subgroup selection are untried.
 
 Reproduce the text candidate with
-`python -m lobe.tasks text lobe-predict+f256+fk8+r0+raw+uniform+latch+h2+b16+n448+square+kall+carry --data enwik8 --lr 0.012 --seed 0`.
+`python -m lobe.tasks text lobe-predict+f256+fk8+r0+raw+uniform+latch+h2+b16+n448+square+kall+adamw+carry --data enwik8 --lr 0.012 --seed 0`.
 Seeds 0 to 4 form the paired comparison. Omit `+square+kall` for its baseline. Raw trial results
 and checkpoints are in `data/research-nov7/`.
 
@@ -271,6 +273,30 @@ Given 2,048 bytes of context at equal bytes a step (batch 8), the length a carri
 trains on, it reads 1.797 (1.2e-2) and 1.804 (6e-3) in 2,048-byte windows: attending further
 back does not buy what the carried memory does.
 
+**Muon.** Text runs train the hidden matrices (2-D, both sides 16 or more, not the byte embedding
+or head) with Muon at AdamW's rate, its update scaled to AdamW's RMS, and the rest with AdamW;
+`+adamw` gives every number above. Newton-Schulz runs on same-shape batches and the step replays
+as one CUDA graph (benchmarks.md). Seed 0, AdamW against Muon:
+
+| model | AdamW | Muon, 1.2e-2 | Muon, 2.4e-2 |
+|---|---|---|---|
+| Lobe, reset / carried | 1.778 / 1.617 | 1.751-1.753 / 1.589-1.590 | 1.754 / 1.590 |
+| conv transformer, reset | 1.802-1.804 | 1.761 | 1.747-1.748 |
+| Gated DeltaNet, reset / carried | 1.928 / 1.865 | 1.905 / 1.836 | 1.912 / 1.845 |
+
+Muon closes the windowed lead (the conv transformer 0.004-0.006 ahead, one seed) and keeps the
+carried one (0.246 over Gated DeltaNet). What the trained weights show: under AdamW one direction
+dominates each matrix. The Lobe's expansions W_e and W_f have stable rank 6-10, their top
+singular value twice the second and its direction the input's token-shared mean (|cos|
+0.91-0.95); the transformer's mlp.0 has 9-10. Under Muon they have 24-54 and 50-61, and the slow
+code is active on 0.15-0.23 of tokens, not 0.10-0.14 (no unit is dead under either). Where the
+gain sits differs: Muon on qkv and mlp.0 alone gives the transformer all of it (1.759), Muon on W_e
+and W_f alone gives the Lobe a third (1.770 and 1.608), and on its other matrices three quarters
+(1.758 and 1.598). The mean direction is used, not wasted: the expansions' input less a running
+mean, under AdamW, costs 0.05-0.08 (Lobe 1.857 and 1.674, transformer 1.848). Hypothesis: AdamW
+gives the dominant direction the minor directions' share of each step; the check is AdamW's and
+Muon's cumulative updates projected on the input's principal directions.
+
 Representative sparse-path learning curves at equal steps:
 
 | steps | 100 | 250 | 500 | 1,000 | 1,500 | 2,000 | 2,500 |
@@ -283,8 +309,9 @@ Reset, in the transformer's own 256-byte windows, the dense squared Lobe leads t
 transformer by 0.116 bits and the transformer given its convolution by 0.026: the convolution is
 most of the reset lead. Carried it leads the best recurrent baseline, Gated DeltaNet, by 0.245
 bits at a third of the Lobe's state and by 0.283 at equal state. Gated DeltaNet gains 0.063
-carrying its state; the Lobe 0.159, and the Lobe's latch alone read 1.860 (section 1): the
-sparse-keyed fast compartment is the carried lead. The sparse-path curve passes the conv
+carrying its state; the Lobe 0.159, and the Lobe's latch alone read 1.860 (section 1).
+Hypothesis: the sparse-keyed fast compartment is the carried lead; the check is the Lobe's fast
+key made dense, or Gated DeltaNet's sparse, at equal state. The sparse-path curve passes the conv
 transformer's final loss at about step 1,100, 2.3 times fewer bytes (the plain transformer's at
 730). The dense path's crossing step is unmeasured. Within a window the transformer gains nothing past 64 bytes (positions 128-256: 1.859);
 the earlier Lobe read 1.769 at every position of a window, carried, so its memory lead was not
@@ -403,14 +430,18 @@ the bit front end divides the deep stack's share by the chunk length.
   error alone (the identity path of qlabs' Noise, where forward-only credit beats Adam
   on its 37.7M transformer at under one token a parameter): a broadcast teacher, as the dopamine
   neurons are. At 4 layers it costs 0.2 bits on both models: the Lobe 2.002 reset and 1.880
-  carried against 1.778 and 1.617, the conv transformer 1.998 against 1.802. Lower layers lose
-  the features the layers above want; the carried memory still gains 0.12.
+  carried against 1.778 and 1.617, the conv transformer 1.998 against 1.802; the carried memory
+  still gains 0.12. Hypothesis: lower layers lose the features the layers above want; the check
+  is credit chained through the top two layers only, whose cost should fall to the lower layers'
+  share.
 - *Consolidation.* Every stream's F starts from a shared F_0, learned by backprop and moved each
   step toward the batch's mean final F (Reptile with the delta rule as its inner loop: the fast
   compartments' short-term memory consolidated, forward-only). With F_0's 65k parameters added,
   1.780 and 1.617 against 1.778 and 1.617; at equal parameters (slow code 384), 1.792-1.793 and
   1.627-1.632 for backprop alone and time constants of 10 and 100 steps, no gap growing along the
-  curve. What streams hold in common, the slow weights already learn.
+  curve. Hypothesis: what streams hold in common, the slow weights already learn; the check is
+  zeroing the trained F_0 (little loss change) and regressing F_0's read on the slow
+  compartment's output (high R^2).
 
 **Wall per multiply-add.** The sparse kernel (stage 3): a compiled step at d 128 is 6.98 ms
 against the transformer's 7.36, so the Lobe reaches the transformer's final loss in 3.4 times less
@@ -561,8 +592,9 @@ works in its place.
    transformer at d 1,024 and cost 0.05 bits at d 128 and 512, so the dense code stays. Next: the
    full-bank copies (F cloned each call) before N_f grows.
 4. **Bits.** Section 3's front end in bits per byte, with the unit swap.
-5. **Scaling** (two points, section 5): the dense squared lead over the conv transformer is
-   0.026 reset at 827k and 0.037 at 12.6M; over Gated DeltaNet carried, 0.245 and 0.160.
+5. **Scaling** (two points, section 5, AdamW): the dense squared lead over the conv transformer
+   is 0.026 reset at 827k and 0.037 at 12.6M; over Gated DeltaNet carried, 0.245 and 0.160. With
+   Muon at 827k the windowed lead is gone and the carried one holds (0.246).
    Next: 0.1M and 100M, with RWKV-7 and Sparse Delta Memory beside them, each tuned at an equal
    trial count.
 6. **Images.** Two rings per scan, one turned by a column step and one by a row step; CIFAR-10;
