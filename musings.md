@@ -418,3 +418,23 @@ before it was built, against the candidate (1.718/1.524, seed 0; at d 512 1.553/
    oracle's 0.043; so "half the writes harm" names noise, not a removable policy. Text decoding
    through `tasks.Actor`'s captured step: 0.27 ms a byte at batch 16 against 4.2 eager, logits
    identical. Kept (no code beyond the existing capture).
+
+38. Constraints on slow-weight updates, worked through in design.md section 6. A larger update
+   can improve its own batch while worsening fresh text. Choosing its size from past windows
+   becomes too conservative early. Protecting each map's input covariance is cheap but loses
+   quality. Protecting the best observed losses of replayed windows loses more as protection
+   strengthens. The guard must represent population performance, not each sample's best score.
+39. A direct head solve separates optimization from estimation. More fitting data changes an
+   early solve from harmful to useful, but a late solve still overfits. Keeping old predictions
+   removes that harm without a gain. Exact linear-output preservation exhausts the update space
+   when the protected inputs span it. A small lossless summary is not supported by the head's
+   covariance spectrum. Approximate constraints remain an open class.
+40. A soft memory of weights works modestly. Lookahead takes five fast updates and averages
+   their endpoint halfway toward the starting weights. It stabilizes a rate that fails alone,
+   improves the paired text runs, and adds only a training weight copy. Its gain survives the
+   larger model and new seeds on the held-out evaluation split, but not the smallest model. It
+   does not establish faster asymptotic learning or explain why the scaling lead shrinks.
+41. A later checkpoint is useful as a reference, not as independently correct weights for each
+   part. Joint interpolation improves the earlier model. Transplanting one later layer makes it
+   worse, and extrapolating previous motion fails. The reference exposes joint adaptation that
+   per-map constraints could prevent. Identifying the useful joint direction remains open.

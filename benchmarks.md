@@ -15,6 +15,14 @@ step with the optimizers, median of seven interleaved rounds of 10:
 | Lobe, 6 layers (memories in the top two, equal parameters) | 16.53 | 9.09 |
 | conv transformer | 10.34 | 9.07 |
 
+Optional text `+lookahead`, five fast steps followed by a half average with the slow weights,
+adds no forward or backward passes. In paired 2,500-step research loops at d 128, both ordinary
+updates and Lookahead take 20.0-20.1 s, excluding validation and forward/backward capture.
+At d 512 they take 133.66 and 133.70 s. These sequential runs show no material timing change,
+not a speedup. Its one extra fp32 weight copy costs 3.16 MiB at 828,142 parameters and
+49.10 MiB at 12,871,294. It adds no parameters or state to the served model.
+Raw runs: `data/research-constraints/`. Quality and the rejected constraint rules: design.md section 6.
+
 A graphed step takes its GPU time; eager, the Lobe step is bound by the CPU's launches (4.4 ms
 to enqueue the forward and 7.0 the backward against 7.4 of GPU work), the transformer's by the
 GPU. `tasks text` replays every training step as one CUDA graph (`tasks.Graphed`; with state

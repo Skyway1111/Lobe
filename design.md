@@ -781,6 +781,93 @@ for 0.011 bits is dearer than depth (19% for 0.004-0.008, section 5) or more ste
   what F_0 holds, as had been supposed; it holds too little, and only until a stream's own writes
   replace it.
 
+**Constraints on larger updates.** The text candidate, unchanged parameters and state, Muon,
+2,500 steps. Seed 0 unless stated. Raw runs and reference checkpoints are in
+`data/research-constraints/`. Each constraint was tested against fresh training windows as well
+as the windows it protected. The 16 x 1,024 baseline reproduces 1.7177 reset and 1.5243 carried.
+
+| training rule | reset | carried |
+|---|---|---|
+| ordinary updates, rate 0.012 | 1.7177 | 1.5243 |
+| ordinary updates, rate 0.024 | 1.7160 | 1.5215 |
+| ordinary updates, rate 0.048 | 1.9426 | 1.8043 |
+| step size minimizing remembered-window loss | 1.7952 | 1.5974 |
+| largest tested step not increasing remembered-window loss | 1.7499 | 1.5544 |
+| input-covariance protection, strengths 0.1, 1, 10 | 1.7186-1.7268 | 1.5255-1.5314 |
+| covariance strength 1, rate 0.024 | 1.7206 | 1.5243 |
+| 20 fresh windows a step | 1.7026 | 1.5108 |
+| 16 fresh windows and 4 replayed | 1.7347 | 1.5437 |
+| replay with loss-regression penalty 1 | 1.8204 | 1.6328 |
+| replay with loss-regression penalty 4 | 2.0559 | 1.8651 |
+
+The step selectors test multipliers 0, 0.25, 0.5, 1, 2, 4 and 8 every 16 steps. Their guard
+batch combines windows from 4, 16, 32 and 64 steps ago. At step 500, multiplying an ordinary
+update by four lowers its own batch's loss from 1.9394 to 1.8068, but raises independent
+training losses from 1.7575/1.9129 to 1.8736/2.0275. The minimum-loss selector responds with
+rates near a quarter of the baseline early in training. It protects immediate performance
+but learns less by the budget's end. This rejects that one-step criterion, not every line search.
+
+Covariance protection stores running 32 x 32 blocks of the inputs to `W_e` and `slow`, using
+one token in 64. Every 16 steps it forms P = inverse(I + lambda C / mean(diag(C))). Each
+Muon update is multiplied by P on the right and restored to its original Frobenius norm.
+It costs little time, but stronger protection loses more quality. Hypothesis: protecting each
+map's outputs separately restricts useful joint changes. The reference-checkpoint transplants
+below support this concern, but do not establish the cause of this optimizer's loss.
+
+Replay stores a reservoir of 256 training windows and their lowest observed mean loss.
+Four windows are replayed beside sixteen fresh ones. A hinge penalty applies when a replay's
+loss exceeds its stored value by 0.02 nats. More protection worsens generalization even while
+sampled replay violations reach zero. Fresh windows beat replay at the same 20-window shape.
+At the baseline's training time, batch 8 for 4,200 steps reads 1.7286-1.7335/1.5308-1.5375
+over rates 0.006-0.024. Batch 32 for 1,200 steps reads 1.7315/1.5368 at 0.024 and worse at
+0.048. The 16-window recipe stays.
+
+Directly solving the output head also exposes the sample limit. On frozen features from 65k
+training bytes, L-BFGS lowers fitting loss at every checkpoint but worsens independent text.
+At 262k bytes it improves validation by 0.054 bits at step 100 and 0.012 at step 500, but
+worsens it by 0.019 at step 2,500. A KL penalty toward old predictions reduces the late harm
+to zero, without a gain. The final head needs 114 of its 128 input covariance directions for
+99% of the energy. Exact preservation of a linear map requires DeltaW X = 0. If the remembered
+inputs span its input space, no nonzero update remains. This rules out unlimited exact
+preservation in fixed linear state. It does not rule out approximate performance constraints.
+
+**Past weights instead of fixed loss bounds.** Optional `+lookahead` implements
+[Lookahead](https://arxiv.org/abs/1907.08610), keeping one slow weight copy.
+After five ordinary optimizer steps, it replaces both copies with their midpoint. A final
+partial group is averaged too. Optimizer moments remain those of the fast steps. At rate
+0.048 it reads 1.7137-1.7180/1.5171-1.5216 on seeds 0-2, against rate 0.024's
+1.7160-1.7192/1.5196-1.5233. Paired mean gains are 0.00209 reset and 0.00200 carried.
+Five-step and ten-step periods were screened at rates 0.024 and 0.048. Five at 0.048 stays.
+The checked effect is stability at the larger fast-step rate, which fails without averaging.
+Variance reduction is a hypothesis, not a measured attribution of the small quality gain.
+
+Confirmation through `tasks text`, seeds 3-5, evaluated on the final million enwik8 bytes
+(99M-100M), excluded from selection (validation is 90M-91M): 1.66448 reset and 1.46529
+carried against 1.66714 and 1.46735. Every pair improves. The paired 95% t intervals for the
+reductions are 0.00036-0.00496 reset and -0.00128-0.00541 carried. These intervals describe
+seed variation on this fixed corpus. On the usual validation span, the same seeds read
+1.71499/1.51911 against 1.71797/1.52173. Raw confirmation: `confirmation.jsonl` (held-out)
+and `confirmation-full.jsonl` (validation).
+At 12.9M, one seed, rate 0.012 with averaging reads 1.5507/1.3703 against the baseline's
+1.5534/1.3728 at 0.006. Training time is unchanged within measurement noise. Model parameters
+and serving state are unchanged. Extra training storage and timing are in benchmarks.md.
+At 0.1M, one seed, rate 0.096 with averaging reads 2.0455/1.8300 against 2.0452/1.8267
+at 0.048, no gain. With a shorter 1,000-step schedule, three paired seeds at d 128 read
+1.8061/1.6057 against 1.8098/1.6078. The larger lead midway through a 2,500-step schedule
+does not establish a large speedup when the baseline gets its own shorter decay schedule.
+Use section 1's command with `+lookahead` and `--lr 0.048`. This is a small training option,
+not a replacement for the default or a resolution of the shrinking scaling lead.
+
+**Reference checkpoints.** The same initialization and architecture provide aligned parameter
+coordinates at steps 100, 500, 1,250 and 2,500. On 64 fixed 1,024-byte validation windows,
+joint interpolation from step 500 to step 2,500 lowers loss monotonically from 1.937 to 1.672.
+Replacing any one layer with its later weights raises loss instead. Extrapolating the preceding
+100-to-500 displacement by 25% raises it to 2.054. A later layer's weights therefore cannot be
+treated as that layer's independent target. The current gradient has cosine 0.014 with the
+future displacement, and the Muon update 0.079. With the stored momentum held fixed, averaging
+32 fresh batch gradients raises the latter to 0.088 and still does not make a fourfold step
+helpful on independent text. Parameter distance is a diagnostic, not an optimality criterion.
+
 **Wall per multiply-add.** At the candidate's shape (16 x 1,024 bytes) a training step replayed
 as one CUDA graph is 7.78 ms against the conv transformer's 9.07 at its 64 x 256 (benchmarks.md),
 14% shorter, and reads 1.718-1.723 reset against 1.747: the Lobe leads in quality and in time a

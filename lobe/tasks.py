@@ -77,6 +77,7 @@ FLAGS = {
     "pk128": {"pk": 128},  # (with f16384)
     "int8": {"state_bits": 8},  # F carried in int8 (serving; train in fp32)
     "adamw": {"opt": "adamw"},
+    "lookahead": {"lookahead": True},  # text: average five fast steps with their starting weights
     "agree": {"agree": True},
 }
 FLAGS |= {
@@ -290,9 +291,12 @@ def text(
     for name in names:
         kind, kw, carry = variant(name)
         rule = kw.pop("opt", "muon")
+        lookahead = kw.pop("lookahead", False)
         torch.manual_seed(seed)
         net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
         opts = optimizers(net, lr, rule, wd)
+        weights = list(net.parameters())
+        slow = [p.detach().clone() for p in weights] if lookahead else None
         g = torch.Generator(device=DEV).manual_seed(seed)
         held = carry and chunks > 1  # a state carried between training steps
         t0, chunk, curve, graph = time.time(), 0, [], None
@@ -315,6 +319,10 @@ def text(
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
             for opt in opts:
                 opt.step()
+            if slow is not None and ((s + 1) % 5 == 0 or s + 1 == steps):
+                with torch.no_grad():
+                    torch._foreach_lerp_(slow, weights, 0.5)
+                    torch._foreach_copy_(weights, slow)
             if s in (50, 99):  # steady state, between compilation and the first evaluation
                 torch.cuda.synchronize()
                 if s == 50:
@@ -384,6 +392,8 @@ def persist(
     model `text` saved at learning rate `lr`."""
     _, va, V = corpus(data)
     kind, kw, _ = variant(names[0])
+    kw.pop("opt", None)
+    kw.pop("lookahead", None)
     net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
     tag = ("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if not jump else f"-jump{jump:g}")
     net.load_state_dict(torch.load(DATA / f"{data}-{names[0]}{tag}.pt"))
