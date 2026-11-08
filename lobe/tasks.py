@@ -174,6 +174,41 @@ def optimizers(net, lr, rule="muon", wd=0.05):
 
 
 # ------------------------------------------------------------------ text
+class Graphed:
+    """A training step's forward and backward replayed as one CUDA graph, so a step costs its GPU
+    time and no launches: the batch is copied into a fixed buffer and the gradients are the
+    graph's (never set to None; each replay writes them afresh)."""
+
+    def __init__(self, net, x):
+        self.x = x.clone()
+        for p in net.parameters():
+            p.grad = None
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):  # kernels compiled and workspaces sized outside the capture
+            for _ in range(2):
+                step(net, self.x, None)
+        torch.cuda.current_stream().wait_stream(side)
+        for p in net.parameters():
+            p.grad = None
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            step(net, self.x, None)
+
+    def __call__(self, x):
+        self.x.copy_(x)
+        self.graph.replay()
+
+
+def step(net, x, states):
+    """Forward and backward on a batch of byte windows; returns the new states."""
+    with amp():
+        o, new = net(x[:, :-1], states)
+        loss = F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten())
+    loss.backward()
+    return new
+
+
 def corpus(name):
     """(train, validation, vocabulary): enwik8's raw bytes split at 90M with the next 1M for
     validation, or Shakespeare's characters split 9:1."""
@@ -216,38 +251,42 @@ def text(
         net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
         opts = optimizers(net, lr, rule, wd)
         g = torch.Generator(device=DEV).manual_seed(seed)
-        t0, states, chunk, curve = time.time(), None, 0, []
+        held = carry and chunks > 1  # a state carried between training steps
+        t0, states, chunk, curve, graph = time.time(), None, 0, [], None
         for s in range(steps):
             for opt in opts:
                 cosine(opt, s, steps, lr)
             if chunk == 0:
                 i = torch.randint(0, len(tr) - chunks * T - 1, (batch,), device=DEV, generator=g)
-                states = [()] * layers if carry else None
+                states = [()] * layers if held else None
             elif jump:
                 hop = torch.rand(batch, device=DEV, generator=g) < jump
                 new = torch.randint(0, len(tr) - chunks * T - 1, (batch,), device=DEV, generator=g)
                 i = torch.where(hop, new, i)
             x = tr[(i + chunk * T)[:, None] + torch.arange(T + 1, device=DEV)]
-            chunk = (chunk + 1) % chunks if carry else 0
-            with amp():
-                o, new = net(x[:, :-1], states)
-                loss = F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten())
-            states = detach(new)
-            for opt in opts:
-                opt.zero_grad()
-            loss.backward()
+            chunk = (chunk + 1) % chunks if held else 0
+            if held:
+                for opt in opts:
+                    opt.zero_grad()
+                states = detach(step(net, x, states))
+            else:
+                graph = graph or Graphed(net, x)
+                graph(x)
             torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
             for opt in opts:
                 opt.step()
-            if s == 50:
-                per = (time.time() - t0) / 51
-                print(
-                    f"  {name}: {per * 1000:.0f} ms a step, projected {per * steps / 60:.1f} min",
-                    flush=True,
-                )
+            if s in (50, 99):  # steady state, between compilation and the first evaluation
+                torch.cuda.synchronize()
+                if s == 50:
+                    t50 = time.time()
+                else:
+                    per = (time.time() - t50) / 49
+                    print(f"  {name}: {per * 1000:.2f} ms a step, projected {per * steps / 60:.1f} min",
+                          flush=True)  # fmt: skip
             if s + 1 in EVAL:
                 curve.append((s + 1, contiguous(net, va, window) if carry else validate(net, va, window)))
                 net.train()
+        del graph
         wall = time.time() - t0
         line = (
             f"{data} {name:20s} lr {lr:g} seed {seed} d {d} batch {batch} {params(net):8d} params: "

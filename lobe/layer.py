@@ -13,7 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from lobe.kernels import counts, kth, lscan, qmul, scan, sparse_delta, top
+from lobe.kernels import counts, kth, lscan, pk_code, qmul, relu2, scan, sparse_delta, top
 
 
 def full(t: torch.Tensor) -> torch.Tensor:
@@ -44,21 +44,15 @@ class ProductKey(nn.Module):
         return (self.a(x)[..., :, None] + self.b(x)[..., None, :]).flatten(-2)
 
     def code(self, x, k):
-        """`code` over the m1 m2 scores without forming them: the top k sums lie among the k x k
-        sums of each side's top k (a unit outside its side's top k is beaten by k others)."""
+        """`code` over the m1 m2 scores without forming them (`pk_code`)."""
         x = self.shared(x)
-        a = full(self.a(x)).unflatten(-1, (self.heads, -1)).topk(k)
-        b = full(self.b(x)).unflatten(-1, (self.heads, -1)).topk(k)
-        s = (a.values[..., :, None] + b.values[..., None, :]).flatten(-2)
-        top = s.topk(k)
-        i, j = a.indices.gather(-1, top.indices // k), b.indices.gather(-1, top.indices % k)
-        v = F.relu(top.values)
-        i, v = i * self.m2 + j, v / (v.norm(dim=-1, keepdim=True) + 1e-6)
+        i, v = pk_code(full(self.a(x)).unflatten(-1, (self.heads, -1)),
+                       full(self.b(x)).unflatten(-1, (self.heads, -1)), k)  # fmt: skip
         return (i, v) if self.heads > 1 else (i[..., 0, :], v[..., 0, :])
 
 
 @torch.no_grad()
-def int8(F_):
+def int8_rows(F_):
     """F's rows in int8, each with a 16-bit scale (absolute maximum / 127); quantizing with the
     rounded scale makes a stored F requantize to itself."""
     scale = (F_.abs().amax(-1, keepdim=True) / 127).clamp_min(1e-7).half()
@@ -82,7 +76,8 @@ class Lobe(nn.Module):
     F k) k^T with rho in (0, 2), 1 at the start. pk: the fast code's units addressed as an m x m
     grid (pk m) or m1 x m2 (pk (m1, m2)), `ProductKey`. fast_dv: the width of the values F stores,
     from their own map, the latch keeping dv. state_bits 8: F carried between calls in int8, a
-    16-bit scale a unit's row (`int8`); each write in fp32. fast_heads: independent fast memories,
+    16-bit scale a unit's row (`int8_rows`); without gradient on the GPU the kernel updates the
+    int8 rows in place, a written row requantized once a chunk. fast_heads: independent fast memories,
     each its own product key, values (fast_dv / heads wide) and rate. pk_rank: the product keys
     read x through a shared projection of that rank."""
 
@@ -160,10 +155,11 @@ class Lobe(nn.Module):
     def compartment(self, mode, f, q, N, x, st):  # noqa: PLR0913
         """One fast compartment over the sequence: delta_t = beta_t (u_t - F_{t-1} key_t),
         F_t = F_{t-1} + delta_t khat_t^T, read F_t q_t. f, q: the code and recall's query as
-        (indices, values), each (B, T, k), over N units. On the GPU with uniform keys the sparse
-        kernel steps through the sequence touching k columns of F a step (`sparse_delta`);
-        otherwise a chunk is solved at once (`chunked`). st: (F (B, N, dv), use counts (B, N) or
-        None, last code) or () or None, as in forward. Returns the reads, u and the new state."""
+        (indices, values), each (B, T, k), over N units. On the GPU with uniform keys or forgotten
+        counts the sparse kernel solves 16 steps at a time touching only the k rows of F a step
+        selects, F carried updated in place (`sparse_delta`); otherwise each chunk is solved
+        densely (`chunked`). st: (F (B, N, dv), use counts (B, N) or None, last code) or () or
+        None, as in forward. Returns the reads, u and the new state."""
         u = self.W_u[mode](x)
         if not self.hash:  # the latch alone
             return u.new_zeros(()), u, None if st is None else ()
@@ -172,16 +168,12 @@ class Lobe(nn.Module):
         if H > 1:  # each head its own memory: heads folded into the batch
             fi, fv = (t.transpose(1, 2).reshape(B * H, T, -1) for t in (fi, fv))
             f, B = (fi, fv), B * H
-        if mode == "recall":
-            (ki, kv), (ri, rv) = f, q
+        shift = mode == "predict"  # the key is the last read; the first, the last call's last code
+        if shift:
+            (ri, rv), (ki, kv) = f, (st[2] if st else (fi.new_zeros(B, 1, fi.shape[-1]),
+                                                        fv.new_zeros(B, 1, fv.shape[-1])))  # fmt: skip
         else:
-            pi, pv = (
-                st[2]
-                if st
-                else (fi.new_zeros(B, 1, fi.shape[-1]), fv.new_zeros(B, 1, fv.shape[-1]))
-            )
-            ki, kv = torch.cat([pi, fi[:, :-1]], 1), torch.cat([pv, fv[:, :-1]], 1)
-            ri, rv = f
+            (ki, kv), (ri, rv) = f, q
         z = full(self.W_b[mode](x))
         uw = full(self.W_uf[mode](x) if self.fast_dv else u)
         if self.write:
@@ -190,19 +182,25 @@ class Lobe(nn.Module):
             z = z.transpose(1, 2).reshape(B, T, 1)
             uw = uw.view(B // H, T, H, -1).transpose(1, 2).reshape(B, T, -1)
         beta = self.beta_max * torch.sigmoid(z)
-        F0 = st[0] if st else None
-        if isinstance(F0, tuple):  # int8 a unit's row and its scale
+        F0, n0 = (st[0], st[1]) if st else (None, None)
+        gpu = (not self.usage or self.forget) and fv.is_cuda and fv.dtype == torch.float32
+        int8 = gpu and self.state_bits == 8 and st is not None and not torch.is_grad_enabled()
+        if isinstance(F0, tuple) and not int8:  # int8 rows and their scales, read in fp32
             F0 = F0[0].float() * F0[1].float()
-        n0 = st[1] if st else None
+        if shift and (self.forget or not gpu):  # every step's key
+            ki, kv, shift = torch.cat([ki, ri[:, :-1]], 1), torch.cat([kv, rv[:, :-1]], 1), False
+        elif shift:
+            ki, kv = ki[:, 0], kv[:, 0]
         kh = None
         if self.forget:
             n, n0 = counts(ki, kv, N, self.forget, n0)
             kw = kv / n
             kh = kw / (kv * kw).sum(-1, keepdim=True).clamp_min(1e-12)
-        if (not self.usage or self.forget) and fv.is_cuda and fv.dtype == torch.float32:
+        if gpu:
             if F0 is None:
-                F0 = fv.new_zeros(B, N, uw.shape[-1])
-            R, Fm = sparse_delta(ki, kv, ri, rv, uw, beta, F0, shift=mode == "predict", kh=kh)
+                F0 = fv.new_zeros(B, N, uw.shape[-1], dtype=torch.int8 if int8 else None)
+                F0 = (F0, fv.new_zeros(B, N, 1, dtype=torch.float16)) if int8 else F0
+            R, Fm = sparse_delta(ki, kv, ri, rv, uw, beta, F0, shift, kh, keep=st is not None)
         else:
             key, read = dense(ki, kv, N), dense(ri, rv, N)
             if kh is not None:
@@ -224,9 +222,9 @@ class Lobe(nn.Module):
             R, Fm = chunked(key, khat, read, uw, beta, None if F0 is None else F0.transpose(1, 2),
                             self.chunk, st is not None, shifted=mode == "predict")  # fmt: skip
             Fm = None if Fm is None else Fm.transpose(1, 2)
-        if self.state_bits == 8 and st is not None:
-            Fm = int8(Fm)
-        new = None if st is None else (Fm, n0, (fi[:, -1:], fv[:, -1:]))
+        if self.state_bits == 8 and st is not None and not int8:
+            Fm = int8_rows(Fm)
+        new = None if st is None else (Fm, n0, (fi[:, -1:].clone(), fv[:, -1:].clone()))  # views break compile
         if H > 1:
             R = R.view(B // H, H, T, -1).transpose(1, 2).reshape(B // H, T, -1)
         return R, u, new
@@ -244,13 +242,17 @@ class Lobe(nn.Module):
         fast_raw = self.W_f is not None or not self.hash  # the slow code stands alone
         if self.raw and fast_raw:  # rectified, its k largest kept in place: no indices needed
             a = full(self.W_e(x))
-            c = (F.relu(a) if self.k >= self.N
-                 else torch.where(a >= kth(a, self.k, self.bits), F.relu(a), 0.0))  # fmt: skip
+            if self.k >= self.N:
+                c = relu2(a) if self.square else F.relu(a)
+            else:
+                c = torch.where(a >= kth(a, self.k, self.bits), F.relu(a), 0.0)
+                c = c.square() if self.square else c
             ci = None
         else:
             ci = code(self.W_e(x), self.k, not (self.raw and fast_raw), bits=self.bits)
             c = dense(*ci, self.N)
-        out = self.slow(c.square() if self.square else c)
+            c = c.square() if self.square else c
+        out = self.slow(c)
         f = q = Nf = None
         if nm and self.hash:
             f = (ci if self.W_f is None else self.W_f.code(x, self.fast_k)
@@ -417,7 +419,7 @@ def rope(x, start=0):
 
 class Square(nn.Module):
     def forward(self, x):
-        return F.relu(x).square()
+        return relu2(x)
 
 
 class Block(nn.Module):

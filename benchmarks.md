@@ -1,35 +1,95 @@
 # Benchmarks
 
 Current numbers on the development machine (RTX 5080, 16 cores), 2026-11-07. Earlier
-measurements are in Learn2Fly-Connectome's git history.
+measurements are in git history.
 
-One enwik8 training step, 64 x 256 bytes, d 128, 4 layers, carried state, 2026-11-07.
-Compiled models with fused AdamW and gradient clipping, median of ten interleaved rounds of 20,
-with no concurrent training jobs:
+**The training step at the candidate's shape.** The text candidate (four product-keyed memories
+of 1,024 x 16 in layers 2-3, 828,126 parameters) at 16 x 1,024 bytes against the conv transformer
+at its own 64 x 256 (861,696), Muon and fused AdamW, median of seven interleaved rounds of 10:
 
-| What | Eager | Compiled |
+| step | eager | forward and backward one CUDA graph | GPU busy | `torch.compile` |
+|---|---|---|---|---|
+| Lobe, 4 layers | 12.29 ms | 7.55 ms | 7.40 ms | 8.23 ms |
+| Lobe, 6 / 8 layers (memories in the top two, equal parameters) | 15.59 / 18.99 | 8.98 / 10.25 | 8.64 / 10.01 | |
+| conv transformer | 11.04 | 9.54 | 9.12 | 9.44 |
+
+A graphed step takes its GPU time; eager, the Lobe step is bound by the CPU's launches (4.4 ms
+to enqueue the forward and 7.0 the backward against 7.4 of GPU work), the transformer's by the
+GPU. `tasks text` replays every step that carries no state between optimizer steps
+(`tasks.Graphed`): a 2,500-step candidate run takes 0.5 min with its validations. What took the
+Lobe's GPU time from 11.06 to 7.40 ms: the product-keyed code fused (`pk_code`: each side's top 8,
+the top 8 of their 64 sums, rectified and normalized, 0.09 ms a layer forward and backward, where
+three `torch.topk` sorts took 0.65) and the squared rectifier fused (`relu2`, one kernel each way
+for five; together 11.06 to 8.11), then the chunked sparse delta rule (1.55 ms to 0.73 for the
+two memory layers). The compiled forward matches eager to 4e-5 with or without carried state.
+
+| What | Time | Notes |
 |---|---|---|
-| Lobe, sparse slow code 448, fast compartment in layers 2-3, 827,144 parameters | | 6.60 ms |
-| Lobe, dense squared slow code, same parameters and recurrent state | | 6.45 ms |
-| transformer, 859,136 parameters | | 7.27 ms |
-| sparse delta rule, one layer, forward and backward (`sparse_delta`, Triton) | 0.42 ms | the chunked solve 1.76 ms |
-| linear scan `lscan`, 64 x 256 x 128, forward and backward | 0.49 ms | |
+| sparse delta rule, forward and backward, 1,024 steps, N 1,024, 16 values, k 8 (`sparse_delta`) | 64 sequences 0.38 ms | the step-by-step kernel it replaced 1.03; 16 sequences 0.25 / 0.60, 256: 1.53 / 1.45 |
+| decoding one byte a call, carried, the candidate: fp32 / int8 F | 3.67 / 3.62 ms at batch 16; 3.35 / 3.29 at 1 | before, 3.91 / 4.26 and 3.61 / 3.90; state 520.8 / 152.8 KiB a stream; byte by byte 1.6081 bits either way |
+| the same, 256 bytes a call | 3.86 / 3.78 ms at batch 16 | before, 4.01 / 4.33 |
 | top k 28 of 448 over 64 x 256 rows (`top`, any N) | 0.122 ms; 16-bit 0.076 ms | `torch.topk` 0.456 ms |
-| text Lobe step, eager, carried, Muon, equal parameters and state: 256 x 128 fast memory | 11.20 ms | |
-| 1,024 x 32, product keys selected from the grid / from each side's top 8 | 11.87 / 12.37 ms | (1,024 x 128 from the grid: 11.75 against 11.35) |
-| 2,048 x 16, the same | 12.52 / 12.06 ms | the factored selection, kept |
-| text Lobe step as above: 256 x 128 / 2,048 x 16 / 4 memories x 1,024 x 16 (equal parameters) | 11.58 / 12.50 / 12.69 ms | |
-| training step at the candidate's shape, 1,024 x 16 bytes, eager: Lobe 4 / 6 / 8 layers (equal parameters) | 13.37 / 16.38 / 20.34 ms | conv transformer at its 256 x 64: 11.24 ms |
-| decoding one byte a call, carried, eager: 256 x 128 fp32 / 2,048 x 16 fp32 / 2,048 x 16 int8 state | 3.49 / 3.90 / 4.25 ms at batch 16; 3.12 / 3.53 / 3.91 at 1 | state a stream 264 / 264 / 80 KiB; int8 converts the whole bank each call |
-| optimizer step, the text Lobe: Muon on 24 hidden matrices (3 shape batches), its step one CUDA graph | 0.61 ms (1.96 uncaptured; torch's per-matrix Muon about 18, inferred from the earlier trial's wall) | fused AdamW on the other 43: 0.125 ms; AdamW on all, foreach 0.55, fused 0.16 |
+| linear scan `lscan`, 64 x 256 x 128, forward and backward | 0.49 ms | |
+| optimizer step, the text Lobe: Muon on 24 hidden matrices (3 shape batches), its step one CUDA graph | 0.61 ms (1.96 uncaptured) | fused AdamW on the other 43: 0.125 ms; AdamW on all, foreach 0.55, fused 0.16 |
 | quaternion prefix product, 64 x 256 x 8, forward and backward | 0.36 ms (Triton scan, closed-form gradient) | 13.65 ms as torch doubling steps |
-| `structure` parity, mod 5, S3; one learner x 3 seeds, 3 workers | 2.1 min | |
-| `structure` recall256, 2 learners, 2 workers | 3.2 min | |
-| `tasks text` enwik8, 2,500 steps | 1.0 min | |
+| `structure` recall256, `lobe2-text`, one worker | 1.6 min | 1.00 / 0.90 / 0.53 at 256 / 512 / 1,024 pairs |
+| `structure` rename, `lobe2` x 2 seeds, 2 workers | 0.9 min | |
 
-Peak extra allocated memory per compiled training step is 574 MiB for the sparse Lobe,
-614 MiB for dense squared, and 655 MiB for the transformer. This excludes resident parameters,
-optimizer state and recurrent inputs. The activation changes quality without adding parameters.
+**The sparse delta rule** solves 16 steps at a time. Within a chunk, (I + diag(beta) A) delta =
+diag(beta) (u - K F) with A_tj = k_t . h_j and the reads Q F + P delta with P_tj = q_t . h_j, both
+from the index matches of the chunk's codes: a parallel kernel a chunk finds them and inverts I +
+diag(beta) A by forward substitution. One program a sequence then walks the chunks: it gathers the
+rows the chunk's keys and reads select, solves with two 16 x 16 products, and adds the writes
+(atomic adds; in int8, each written row requantized once with every step's share, so a row repeated
+in a chunk is written alike), loading the next chunk's inputs meanwhile. The backward walks F back
+from F_T a chunk at a time with dL/dF carried, and a parallel kernel adds the gradients through the
+matches. Every output and gradient agrees with a float64 recurrence to 1e-5 relative (mostly 1e-7)
+in each mode, write vectors and value blocks included; the layer's kernel path matches its dense
+path to 2e-7 and one call matches two carried ones to 2.4e-7. The step kernel it replaced took one
+dependent L2 round trip a step (0.26 us forward, 0.5 backward): latency, not arithmetic, since four
+values a program in place of sixteen gained 9% and sixteen times the sequences cost 2.4 times.
+Chunks shorten that chain sixteenfold for about three times the arithmetic, so the chunked kernel
+wins up to about one sequence an SM and ties at 256. F carried is updated in place, so a decoded
+byte touches only the rows its codes select: the int8 bank is no longer converted whole each call,
+and the backward copies F only when the caller keeps it (no carried training state at `--chunks 1`,
+so no copy). The fp32 writes and the backward add with atomics, so a run's last bits vary between
+repeats: three runs of the candidate's seed 0 read 1.723-1.724 reset and 1.531-1.534 carried (as
+wide as its seeds), an agent's chaotic returns by a goal or more on one seed (the maze 4.76 and
+6.08; the step kernel repeated exactly). Over 12 seeds of the maze (uniform product-keyed memories)
+it reads 5.81 (sd 1.15) against the step kernel's 6.30 (0.96), paired -0.50 +- 0.43, the last six
+seeds even (5.91 against 5.95).
+
+What did not pay: the gathered rows saved for the backward (67 MB a layer, 160 us to read back
+against walking F back); each match tile as one 3-D compare (twice the time of a loop over
+slots); one warp a sequence in the backward (registers spill, 4.5 times slower); earlier, the
+input projections fused into one GEMM (a weight copy a step and non-contiguous slices into `top`)
+and a CUDA kernel with each lane owning one value column in shared memory (2.2 ms against the step
+kernel's 0.42 without software-pipelined index loads; nvcc 12.8 on sm_120 faulted unless a
+never-taken bounds check guarded the indices).
+
+Earlier text-layer savings, at 64 x 256 (git history): the kernel for the chunked solve (16.9 to
+12.5 ms), `top` for any N (the slow code at N 448 had fallen back to `torch.topk`, 12.0), the fast
+compartment in two of four layers, 16-bit selection, and the slow code kept in place by its k-th
+value (`kth`: `where(a >= kth, relu(a), 0)`, no indices, scatter or gather). Product keys for the
+slow code step 134.5 ms at d 1,024 against the dense code's 182.3 and the transformer's 174.7, and
+cost 0.05 bits at d 128 and 512.
+
+Step time against width, four layers and 64 x 256 bytes, eager fp32 with TF32 and fused AdamW,
+with the step-by-step kernel and unfused rectifier. The slow code is 4d wide. Five interleaved
+rounds of 20, after pruning unused readouts. Dense squared saves memory but is about 3.5% slower
+than sparse at these widths:
+
+| d | parameters, Lobe / transformer | sparse Lobe | dense squared Lobe | transformer |
+|---|---|---|---|---|
+| 512 | 12.61M / 12.87M | 57.27 ms | 59.22 ms | 52.99 ms |
+| 1,024 | 49.34M / 50.91M | 155.80 ms | 161.34 ms | 150.64 ms |
+
+Peak extra allocations at d 1,024 are 5,234, 4,977 and 4,835 MiB respectively. Large-width
+graphed timing is unmeasured. Raw measurements are in `data/research-nov7/`.
+
+At d 1,024 the slow code's dense (B, T, 4d) tensor and the top k over 4,096 units lead. Under TF32
+a sequence read in pieces of other lengths changes the GEMMs' rounding (1e-4), and a code's
+selection can flip on it; in fp32 a stepwise read matches one call to 7e-7.
 
 Forgotten use counts, warmed GPU calls, including their final state and scratch allocations:
 
@@ -41,49 +101,12 @@ Forgotten use counts, warmed GPU calls, including their final state and scratch 
 
 `counts` applies decay only when a unit is touched, then decays the final N_f values once.
 Scratch is O(B N_f + B T k), not O(B T N_f). Maximum count error against the dense scan is
-8e-6 in these cases. Forward values and every sparse-delta gradient agree with a direct
-float64 recurrence to 8e-6 on the checked shapes. The shifted kernel now supports unequal write
-weights, so forgotten counts retain its register reuse. These are component timings, not full
-training speedups. Full-bank F copies remain.
+8e-6 in these cases.
 
 One actor step, 256 environments, d 64, two layers, median of ten interleaved rounds of 100:
 eager 2.36 ms, `tasks.Actor` CUDA graph 0.188 ms, 12.5 times faster. The graph adds 36.8 MiB
 of allocated tensors and 88 MiB of reserved device memory to 16.55 MiB of recurrent state for
 the batch. This is an execution-cache tradeoff, not smaller model state. Input strides are
-preserved for exact TF32 parity. Episodes start eagerly, and graph kernels read updated weights.
-Quaternion and Boolean-register configurations retain eager stepping because they copy CPU tables.
-
-The sparse delta rule steps through a sequence one program per (sequence, 32 values): a step
-gathers and scatters the k columns its key and read select, so its cost is independent of N_f; in
-predict mode the key is the last read, so the write's columns and prediction carry in registers.
-The backward walks back from F_T, undoing each write. 2.7 us a step at one program per sequence,
-0.4 forward and 1.2 backward per step at blocks of 32 values and one warp. The text layer's step
-went from 17.9 ms: the kernel for the chunked solve (16.9 to 12.5), `top` for any N (the slow code
-at N 448 had fallen back to `torch.topk`, 12.0), the fast compartment in two of four layers,
-16-bit selection (7.47 to 7.17 compiled), and the slow code kept in place by its k-th value
-(`kth`: `where(a >= kth, relu(a), 0)`, no indices, scatter or gather; 6.98); the latch's own
-output map and the fast read's gate then cost one d x d product a layer and are paid for by a
-narrower slow code (6.69 against the transformer's 7.07, the same day). Product keys for the slow
-code (two halves of sqrt N sub-keys, `embedding_bag` over k rows) step 134.5 ms at d 1,024 against
-the dense code's 182.3 and the transformer's 174.7, and cost 0.05 bits at d 128 and 512. What did not pay: the input projections fused into one GEMM (slower: a weight
-copy a step and non-contiguous slices into `top`); a CUDA kernel with each lane owning one value
-column in shared memory (2.2 ms against 0.42 without software-pipelined index loads, and nvcc 12.8
-on sm_120 faulted unless a never-taken bounds check guarded the indices); and, earlier, chunks of
-64 or 128 and full text-training CUDA graphs.
-
-Step time against width, four layers and 64 x 256 bytes, eager fp32 with TF32 and fused AdamW.
-The slow code is 4d wide. Five interleaved rounds of 20, after pruning unused readouts.
-Dense squared saves memory but is about 3.5% slower than sparse at these widths:
-
-| d | parameters, Lobe / transformer | sparse Lobe | dense squared Lobe | transformer |
-|---|---|---|---|---|
-| 512 | 12.61M / 12.87M | 57.27 ms | 59.22 ms | 52.99 ms |
-| 1,024 | 49.34M / 50.91M | 155.80 ms | 161.34 ms | 150.64 ms |
-
-Peak extra allocations at d 1,024 are 5,234, 4,977 and 4,835 MiB respectively. Large-width
-compiled timing is unmeasured. Raw measurements are in `data/research-nov7/`.
-
-At d 1,024 the slow code's dense (B, T, 4d) tensor and the top k over 4,096 units lead. Under TF32
-a sequence read in pieces of other lengths changes the GEMMs' rounding (1e-4), and a code's
-selection can flip on it; in fp32 a stepwise read matches one call to 7e-7. Recall at 256 pairs
-(length 768): 177 s (N_f 256) and 190 s (N_f 1,024) for 3,000 steps at d 64.
+preserved for exact TF32 parity, and the captured step matches eager stepping exactly with F
+updated in place. Episodes start eagerly, and graph kernels read updated weights. Quaternion and
+Boolean-register configurations retain eager stepping because they copy CPU tables.

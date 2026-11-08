@@ -70,12 +70,14 @@ Worked through (the log below has each result and what it changed):
 5. The front end: the width-4 convolution stays essential; key, gated and write-back variants do
    not add.
 6. More active units: 16 for one memory, 8 within several; no stacking.
-7. Memories lower in the stack: worse at this budget. Depth to 6 helps a little, at 22% time.
+7. Memories lower in the stack: worse at this budget. Depth to 6 helps a little, at 19% time
+   graphed.
 
 What the round points to next:
 
-- Speed. The candidate's step is 19% longer than the conv transformer's, enough to even the reset
-  lead at equal time; the 1,024-step sequential kernel on 64 programs is the obvious target.
+- Speed, closed: the step was bound by launches eagerly and by a 1,024-step sequential kernel;
+  graphed, with the kernel in chunks of 16, it is 21% shorter than the conv transformer's
+  (benchmarks.md), so the reset lead now holds at equal time.
 - Values keep paying about 0.005 a doubling: in int8, eight times today's values is 2.3 times
   today's bytes. A choice of budget, not a lever.
 - Reset trades against carried through window count and length (512 x 32: 1.716/1.541; 1,024 x

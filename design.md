@@ -44,12 +44,13 @@ convolution:
   which steers a write onto the less-used units (`forget`; text 1.635 against 1.633, neutral).
   Each unit's next use applies `decay**gap` to skip idle steps. Counts allocate
   O(B N_f + B T k) scratch, not O(B T N_f). The CPU uses the same forgetting rule.
-  On the GPU the memory runs step by step
-  (`kernels.sparse_delta`): a step gathers and scatters the 8 columns its key and read select, so
-  its cost is independent of N_f, and with the key the last read, the write's prediction is the
-  last read, including when use counts change the write vector. The backward walks back from
-  F_T, undoing each write. Recall (key f_t, read a query
-  code) is the same kernel. In text the compartment sits in the upper half of the stack only.
+  On the GPU the memory runs 16 steps at a time
+  (`kernels.sparse_delta`): within a chunk, (I + diag(beta) A) delta = diag(beta) (u - K F) with
+  A_tj = k_t . h_j from the codes' index matches (DeltaNet's WY form on sparse keys); between
+  chunks, a gather and a scatter of the rows the chunk's keys and reads select, so its cost is
+  independent of N_f. The carried F is updated in place, in int8 rows too, and the backward walks
+  back from F_T a chunk at a time. Recall (key f_t, read a query code) is the same kernel. In
+  text the compartment sits in the upper half of the stack only.
   Its code can be product-keyed (`pk`): unit (i, j) of an m1 x m2 grid scored a_i + b_j, the
   top k found among each side's top k without forming the grid; with F's values from their own
   narrower map (`fast_dv`, the latch keeping d), 2,048 units 16 values wide hold today's state
@@ -356,18 +357,21 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   its best 32 output directions without retraining, the 1,024 x 128 memory loses 0.010 (64: 0.0002,
   16: 0.056); trained 32 wide, nothing. At 8 values carried falls back. Four active units of 256
   or 1,024 read worse (1.595, 1.581). The write gate adds 0.005 at 32 values, nothing at 16. The
-  step is 6-8% slower eager (benchmarks.md), launches rather than arithmetic: equal parameters are
-  equal multiply-adds here.
+  step was 6-8% slower eager, launches rather than arithmetic (equal parameters are equal
+  multiply-adds here); graphed, launches cost nothing (benchmarks.md).
 - Precision: the delta rule stepped with each written unit's row rounded after every write reads
   as fp32 to four places in int8 with a per-row scale, fp16 and bf16, on 8,192-byte streams of
   the 1,024 x 128 and 2,048 x 16 memories (the path is live: int4 costs 0.006, zeroing the writes
   0.283). In int8 with a 16-bit scale, 2,048 x 16 holds 37 KB a layer against today's 131 KB in
   fp32. Hypothesis: each write measures its error from the rounded F, so it corrects the last
   rounding; the check is the read's error against fp32 staying flat along a stream. Carried
-  between calls in int8 (`int8`, a 16-bit scale a unit's row, each write in fp32), the trained
-  2,048 x 16 model reads the same decoding one byte a call (1.6460 against 1.6461) and in
-  256-byte chunks (1.5313); its state is 80 KiB a stream against 264 KiB, and a byte takes 10%
-  longer (4.25 ms against 3.90 at batch 16) because each call converts the whole bank.
+  between calls in int8 (`int8_rows`, a 16-bit scale a unit's row), the trained 2,048 x 16 model
+  reads the same decoding one byte a call (1.6460 against 1.6461) and in 256-byte chunks
+  (1.5313), its state 80 KiB a stream against 264 KiB. The kernel updates the int8 rows in place,
+  each written row requantized once a chunk with every step's share (bit-identical to that
+  rounding emulated in float64): the candidate reads 1.6081 byte by byte from either state, 152.8
+  KiB a stream against 520.8, and a byte takes no longer (3.62 ms against fp32's 3.67 at batch
+  16; 10% longer when each call converted the whole bank).
 - Where the gain lives (2,048 x 16 against 256 x 128). Zeroing a layer's read costs layer 2
   0.211 and layer 3 0.046, against 0.159 and 0.103. Of a write's overlap with past reads, the
   share whose read was followed by the byte now written (x[s+1] = x[t]) rises from 0.28 to
@@ -407,15 +411,14 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   | 8 x 1,024 x 16 (slow code 352, one seed) | 131,072 | 1.755 | 1.530 |
 
   Given twice the values, four memories gain 0.023 carried where one memory with more addresses
-  gains 0.002: independent keys and rates are worth more than size, as Gated DeltaNet's heads
-  were. Half the values cost 0.013-0.024 (1,024 x 16: 1.565; 2,048 x 8: 1.576; 2 x 512 x 16:
-  1.567). Each memory needs 1,024 addresses (512 read worse) and its own key projections, which
-  is what eight memories pay for in slow code and reset. Four of 1,024 x 16 in int8 (lossless
-  here too, 1.5543 both ways) are 73.7 KB a layer, 0.56 of today's 131 KB; the step is 9.6%
-  slower eager than today's (benchmarks.md). More addresses in one memory (4,096 to 16,384) leave
-  enwik8 flat but hold a passage far longer: one repeated after 1k, 4k and 16k bytes of other text
-  is helped by 0.499, 0.221 and -0.058 bits at 2,048 units and 0.736, 0.500 and 0.176 at 16,384.
-  Retention is capacity-limited; enwik8's text rarely repeats past about 2k bytes.
+  gains 0.002: independent keys and rates are worth more than size, as Gated DeltaNet's heads were.
+  Half the values cost 0.013-0.024 (1,024 x 16: 1.565; 2,048 x 8: 1.576; 2 x 512 x 16: 1.567). Each
+  memory needs 1,024 addresses (512 read worse) and its own key projections, which is what eight
+  memories pay for in slow code and reset. Four of 1,024 x 16 in int8 (lossless here too, 1.5543
+  both ways) are 73.7 KB a layer, 0.56 of today's 131 KB. More addresses in one memory (4,096 to
+  16,384) leave enwik8 flat but hold a passage far longer: one repeated after 1k, 4k and 16k bytes
+  of other text is helped by 0.499, 0.221 and -0.058 bits at 2,048 units and 0.736, 0.500 and 0.176
+  at 16,384. Retention is capacity-limited; enwik8's text rarely repeats past about 2k bytes.
 - The memories' keys through one shared projection of rank r (`pk_rank`), each memory then
   scoring its two grid sides from those r numbers: rank 16 frees the slow code to 500 and reads
   1.735-1.737 and 1.529-1.532 on three seeds against 1.743-1.745 and 1.529-1.533, 0.008 better
@@ -431,13 +434,15 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
 - Streams of one chunk, fresh windows every step and no state carried across optimizer steps
   (`--chunks 1`): 1.723-1.728 reset and 1.530-1.534 carried on three seeds against 1.735-1.737 and
   1.529-1.532 with two, 0.011 better reset (four chunks: 1.746/1.530). Carrying streams halves the
-  independent windows a step sees, and reset depends on that variety, as on batches below 16
-  (2,048 x 8: 1.760); the memory learns to use its state within each 1,024-byte window, so carried
+  independent windows a step sees, and reset depends on that variety, as on batches below 16 (2,048
+  x 8: 1.760); the memory learns to use its state within each 1,024-byte window, so carried
   evaluation keeps its gain. 512 x 32 trades the two (1.716/1.541). Six and eight layers at equal
-  parameters (memories in the top two) read 1.719/1.523 and 1.721/1.524 at 22% and 52% longer
-  steps, not kept. Eight memories of 2,048 x 16 (eight times the values) read 1.737/1.518: values
-  keep paying about 0.005 a doubling past twice. The baselines keep their own best recipe, 256 x
-  64: at 1,024-byte spans the conv transformer reads 1.805 and Gated DeltaNet 1.926/1.850.
+  parameters (memories in the top two) read 1.719/1.523 and 1.721/1.524 (one seed) at 19% and 36%
+  longer graphed steps (22% and 52% eager), not kept; six layers' graphed step (8.98 ms) is still
+  shorter than the conv transformer's (9.54). Eight memories of 2,048 x 16 (eight times the values)
+  read 1.737/1.518: values keep paying about 0.005 a doubling past twice. The baselines keep their
+  own best recipe, 256 x 64: at 1,024-byte spans the conv transformer reads 1.805 and Gated DeltaNet
+  1.926/1.850.
 - Allotting state by layer is flat: layer 2 4,096 x 16 with layer 3 the latch alone, 2,048 x 24
   with 1,024 x 16, 4,096 x 12 with 1,024 x 16, and the mirror 1,024 x 16 with 2,048 x 24, at
   equal state and parameters, read 1.740-1.747 and 1.564-1.572 (one seed each), within the even
@@ -606,9 +611,11 @@ the bit front end divides the deep stack's share by the chunk length.
   zeroing the trained F_0 (little loss change) and regressing F_0's read on the slow
   compartment's output (high R^2).
 
-**Wall per multiply-add.** The sparse kernel (stage 3): a compiled step at d 128 is 6.98 ms
-against the transformer's 7.36, so the Lobe reaches the transformer's final loss in 3.4 times less
-time. Sparse slow reads may reduce backward work at larger N.
+**Wall per multiply-add.** At the candidate's shape (16 x 1,024 bytes) a training step replayed
+as one CUDA graph is 7.55 ms against the conv transformer's 9.54 at its 64 x 256 (benchmarks.md),
+21% shorter, and reads 1.723 reset against 1.747: the Lobe leads in quality and in time a step.
+Eager, the Lobe's step is bound by launching its smaller kernels (12.29 ms against 11.04); its
+GPU work is 7.40 ms against 9.12. Sparse slow reads may reduce backward work at larger N.
 
 The hypothesis, stated so it can lose: the layer on the bit front end keeps its data efficiency
 on bytes and, with the kernel, reaches every target of section 7 in less wall time than the
@@ -746,11 +753,15 @@ stays in the section each item names.
 
 **Next, in order.**
 
-1. Speed at the new shape: the Lobe's eager step at 1,024 x 16 is 19% longer than the conv
-   transformer's at 256 x 64 (13.37 against 11.24 ms), which roughly evens the reset lead at equal
-   time. The sparse kernel steps 1,024 times on 64 programs (B x memories); parallel over the
-   sequence (chunks of the scan) or over value blocks, compiled timing, and the full-bank copies.
-2. The sparse delta kernel on int8 rows (with 1), so int8 state costs no time.
+1. Depth at graphed cost: six layers read 0.004 reset and 0.008 carried better (one seed) for a
+   19% longer graphed step, still shorter than the conv transformer's; seeds, and the two at
+   equal training time, decide it (section 5).
+2. The sparse kernel at many sequences and its determinism: it ties the step kernel at 256
+   (streams x memories), the backward's atomic adds and the post kernel's registers (216 at one
+   warp) the levers, before runs at batch 64 with several memories; and the atomic adds make
+   repeats of a seed differ (the candidate's carried by 0.003, as its seeds do; an agent by a
+   goal), where paired comparisons want them equal: written rows summed once a chunk, as the
+   int8 forward does (benchmarks.md).
 3. The open hypotheses' checks: the sparse key as the carried lead and Muon's minor-direction
    share (section 5); consolidation's null (section 6).
 4. Affine registers over F_p, s -> a s + b mod p: over F_2 the Boolean registers, over F_3
@@ -765,15 +776,15 @@ stays in the section each item names.
 1. **Structure**, done (section 8): not a lookup; depth composes in context; beta stays in
    [0, 1]; in-context binding wants writes onto less-used units.
 2. **Two codes**, done (section 2): 1.901 at half the private state, 1.871 at equal state.
-3. **Speed**, done (benchmarks.md): the sparse delta kernel steps k columns of F at a time
-   (0.42 ms a layer, forward and backward, against the chunked solve's 1.76); the slow code kept
-   in place by its k-th value, or dense and squared on text. The dense squared text step is
-   6.45 ms compiled against the transformer's 7.27, with fewer parameters. Eager steps remain
-   7-12% slower at d 512 and 1,024. Event-based counts remove O(B T N_f) scratch, and captured
-   actor steps are 12.5 times faster at the measured batch. Product keys make the slow code 26%
-   faster than the transformer at d 1,024 and cost 0.05 bits at d 128 and 512, so the dense code
-   stays. Muon's step is one CUDA graph. Open: the full-bank copies (F cloned each call) before
-   N_f grows.
+3. **Speed**, done (benchmarks.md): the sparse delta rule solves 16 steps at a time, the
+   sequential walk over chunks gathering and scattering only the rows the codes select, F updated
+   in place (int8 rows too, at no cost in time); the product-keyed code and the squared rectifier
+   fused; training steps replayed as one CUDA graph. The candidate's step is 7.55 ms against the
+   conv transformer's 9.54. Eager steps remain 7-12% slower at d 512 and 1,024 (unmeasured
+   graphed). Event-based counts remove O(B T N_f) scratch, and captured actor steps are 12.5
+   times faster at the measured batch. Product keys make the slow code 26% faster than the
+   transformer at d 1,024 and cost 0.05 bits at d 128 and 512, so the dense code stays. Muon's
+   step is one CUDA graph.
 4. **Bits**, not started: section 3's front end in bits per byte, with the unit swap.
 5. **Scaling**, partial (two points, section 5, AdamW): the dense squared lead over the conv
    transformer is 0.026 reset at 827k and 0.037 at 12.6M; over Gated DeltaNet carried, 0.245 and
@@ -805,7 +816,7 @@ Research questions not yet in section 9's queue.
 - Counts mod q for q outside {2, 3, 5}: phase rings drift, and rounded ones do not learn. A ring
   snapped to the cyclic group of order q, by the same straight-through snap as 2I, is the test.
 - Recall at scale: capacity follows N_f (section 8); 100k tokens of distinct facts need N_f in the
-  tens of thousands, which the sparse kernel affords per step but not its full-bank copies.
+  tens of thousands, which the sparse kernel affords: a step touches k rows, F updated in place.
 - Rules from examples: increment from two demonstrations at 0.35-0.43 of 32-bit queries, half of
   what they determine; a protected write (a few recent keys held fixed by a small projection) and
   a value-to-address consistency for two hops are untried.

@@ -33,8 +33,10 @@ from __future__ import annotations
 import argparse
 import itertools
 import multiprocessing as mp
+import os
 import time
 from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -503,6 +505,11 @@ def table(test, rows):
         print(f"{name:12s}" + "".join(f"{c:>13s}" for c in cells))
 
 
+def own_cache(slots):
+    """Each worker its own Triton cache: on Windows two processes publishing one kernel collide."""
+    os.environ["TRITON_CACHE_DIR"] = str(Path.home() / ".triton" / f"cache-worker{slots.get()}")
+
+
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
     p.add_argument(
@@ -516,7 +523,11 @@ if __name__ == "__main__":
     t0 = time.time()
     jobs = [(t, ln, s, a.lr) for t in a.tests for ln in a.learners for s in range(a.seeds)]
     results: dict = {t: {} for t in a.tests}
-    with ProcessPoolExecutor(a.workers, mp_context=mp.get_context("spawn")) as ex:
+    ctx = mp.get_context("spawn")
+    slots = ctx.Queue()
+    for w in range(a.workers):
+        slots.put(w)
+    with ProcessPoolExecutor(a.workers, mp_context=ctx, initializer=own_cache, initargs=(slots,)) as ex:
         for test, learner, seed, n, score, wall in ex.map(job, jobs):
             print(f"  {test} {learner} seed {seed}: {n} params, {wall:.0f} s, "
                   + ", ".join(f"{k} {v:.3f}" for k, v in score.items()), flush=True)  # fmt: skip
