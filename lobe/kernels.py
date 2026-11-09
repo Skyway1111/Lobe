@@ -65,14 +65,15 @@ def top(a: torch.Tensor, k: int, bits: int = 32) -> torch.Tensor:
 
 
 @triton.jit
-def _relu2(A, Y, n, BACK: tl.constexpr, BLOCK: tl.constexpr):
+def _relu2(A, G, Y, n, BACK: tl.constexpr, BLOCK: tl.constexpr):
     off = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     m = off < n
-    r = tl.maximum(tl.load(A + off, mask=m, other=0.0), 0.0)
-    if BACK:  # Y holds dL/dy on entry and dL/da on exit
-        tl.store(Y + off, 2 * r * tl.load(Y + off, mask=m, other=0.0), mask=m)
+    r = tl.maximum(tl.load(A + off, mask=m, other=0.0).to(tl.float32), 0.0)
+    if BACK:  # G holds dL/dy, Y gets dL/da
+        y = 2 * r * tl.load(G + off, mask=m, other=0.0).to(tl.float32)
     else:
-        tl.store(Y + off, r * r, mask=m)
+        y = r * r
+    tl.store(Y + off, y.to(Y.dtype.element_ty), mask=m)
 
 
 class Relu2(torch.autograd.Function):
@@ -81,22 +82,89 @@ class Relu2(torch.autograd.Function):
         a = a.contiguous()
         ctx.save_for_backward(a)
         y = torch.empty_like(a)
-        _relu2[(triton.cdiv(a.numel(), 1024),)](a, y, a.numel(), BACK=False, BLOCK=1024)
+        _relu2[(triton.cdiv(a.numel(), 1024),)](a, a, y, a.numel(), BACK=False, BLOCK=1024)
         return y
 
     @staticmethod
     def backward(ctx, g):
         (a,) = ctx.saved_tensors
-        g = g.contiguous().clone()
-        _relu2[(triton.cdiv(a.numel(), 1024),)](a, g, a.numel(), BACK=True, BLOCK=1024)
-        return g
+        da = torch.empty_like(a)
+        _relu2[(triton.cdiv(a.numel(), 1024),)](a, g.contiguous(), da, a.numel(), BACK=True, BLOCK=1024)
+        return da
 
 
 def relu2(a):
-    """relu(a)^2, one kernel each way."""
-    if not (a.is_cuda and a.dtype == torch.float32):
+    """relu(a)^2, one kernel each way, in fp32 or bf16."""
+    if not (a.is_cuda and a.dtype in (torch.float32, torch.bfloat16)):
         return F.relu(a).square()
     return Relu2.apply(a)
+
+
+@triton.jit
+def _sq_mm(A, Bm, C, BIAS, AUX, M, N, K, sam, sak, sbk, sbn, BACK: tl.constexpr,
+           BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, GROUP: tl.constexpr):  # fmt: skip
+    """C = relu(A B + bias)^2, or with BACK C = 2 sqrt(AUX) (A B): a GEMM, fp32 accumulate, the
+    squared rectifier or its derivative the epilogue (relu(a) = sqrt(c))."""
+    pid = tl.program_id(0)
+    nm, nn = tl.cdiv(M, BM), tl.cdiv(N, BN)
+    first = pid // (GROUP * nn) * GROUP  # GROUP row tiles walk the columns together: B stays in L2
+    size = min(nm - first, GROUP)
+    pm = first + (pid % (GROUP * nn)) % size
+    pn = (pid % (GROUP * nn)) // size
+    rm, rn, rk = pm * BM + tl.arange(0, BM), pn * BN + tl.arange(0, BN), tl.arange(0, BK)
+    ap = A + rm[:, None].to(tl.int64) * sam + rk[None, :] * sak
+    bp = Bm + rk[:, None] * sbk + rn[None, :] * sbn
+    acc = tl.zeros((BM, BN), tl.float32)
+    for k in range(0, K, BK):
+        a = tl.load(ap, mask=(rm[:, None] < M) & (rk[None, :] + k < K), other=0.0)
+        acc = tl.dot(a, tl.load(bp, mask=(rk[:, None] + k < K) & (rn[None, :] < N), other=0.0), acc)
+        ap += BK * sak
+        bp += BK * sbk
+    m = (rm[:, None] < M) & (rn[None, :] < N)
+    off = rm[:, None].to(tl.int64) * N + rn[None, :]
+    if BACK:
+        acc = 2 * tl.sqrt(tl.load(AUX + off, mask=m, other=0.0).to(tl.float32)) * acc
+    else:
+        acc = tl.maximum(acc + tl.load(BIAS + rn, mask=rn < N, other=0.0).to(tl.float32)[None, :], 0.0)
+        acc = acc * acc
+    tl.store(C + off, acc.to(C.dtype.element_ty), mask=m)
+
+
+def _sq(a, b, bias=None, aux=None):
+    """`_sq_mm` on (M, K) a and (K, N) b; tiles timed at d 512 (the forward reads W_e^T column-major,
+    the backward W_s row-major), fixed so runs repeat."""
+    (M, K), N = a.shape, b.shape[1]
+    BM, BN, BK, W, S = (64, 128, 64, 4, 4) if aux is not None else (128, 128, 32, 8, 3)
+    c = torch.empty(M, N, device=a.device, dtype=a.dtype)
+    _sq_mm[(triton.cdiv(M, BM) * triton.cdiv(N, BN),)](
+        a, b, c, a if bias is None else bias, a if aux is None else aux, M, N, K, a.stride(0), a.stride(1),
+        b.stride(0), b.stride(1), BACK=aux is not None, BM=BM, BN=BN, BK=BK, GROUP=8, num_warps=W, num_stages=S)  # fmt: skip
+    return c
+
+
+class Squared(torch.autograd.Function):
+    """W_s relu(W_e x + b)^2 in bf16, the code c saved for the backward (relu(a) = sqrt(c))."""
+
+    @staticmethod
+    def forward(ctx, x, We, be, Ws):
+        c = _sq(x, We.T, be)
+        ctx.save_for_backward(x, We, Ws, c)
+        return c @ Ws.T
+
+    @staticmethod
+    def backward(ctx, g):
+        x, We, Ws, c = ctx.saved_tensors
+        g = g.contiguous()
+        da = _sq(g, Ws, aux=c)
+        return da @ We, da.T @ x, da.sum(0), g.T @ c
+
+
+def squared(x, We, be, Ws):
+    """The dense squared slow compartment, W_s relu(W_e x + b)^2, in bf16: relu^2 as the forward
+    GEMM's epilogue and its derivative as the backward's (`Squared`)."""
+    bf = torch.bfloat16
+    s = Squared.apply(x.reshape(-1, x.shape[-1]).to(bf), We.to(bf), be.to(bf), Ws.to(bf))
+    return s.view(*x.shape[:-1], -1)
 
 
 @triton.jit

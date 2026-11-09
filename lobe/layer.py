@@ -13,12 +13,24 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from lobe.kernels import counts, kth, lscan, pk_code, qmul, relu2, scan, sparse_delta, top
+from lobe.kernels import counts, kth, lscan, pk_code, qmul, relu2, scan, sparse_delta, squared, top
 
 
 def full(t: torch.Tensor) -> torch.Tensor:
     """fp32 for a 16-bit tensor (autocast's output), anything else as it is."""
     return t.float() if t.dtype in (torch.bfloat16, torch.float16) else t
+
+
+_ON = {}
+
+
+def on(table, like):
+    """A constant table on like's device and dtype, copied once: a copy from the CPU each call
+    cannot be captured in a CUDA graph."""
+    key = (id(table), like.device, like.dtype)
+    if key not in _ON:
+        _ON[key] = table.to(like)
+    return _ON[key]
 
 
 def code(a: torch.Tensor, k: int, norm: bool = True, bits: int = 32):
@@ -106,13 +118,16 @@ class Lobe(nn.Module):
     each step one of the p^2 maps s -> a s + b mod p, a and b each its own softmax's argmax
     (straight-through, `Affine`), exact at any length. seq: a sequential block, the slow code
     reading LN2(h + the memories', latch's, rings' and registers' outputs) + the convolution's
-    term, so it processes what this layer retrieved (needs the fast code apart: fast_N)."""
+    term, so it processes what this layer retrieved (needs the fast code apart: fast_N). st: the
+    fast code and recall's query straight-through, forward their top k, backward as the code over
+    every unit (relu(a) / |relu(a)|), so a read has a gradient toward an address it did not
+    select (solved densely)."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
                  conv=4, raw=False, latch=False, hash=True, exact=False, bits=32, forget=None,
                  bregs=0, square=False, write=0, pk=0, fast_dv=None, state_bits=32, fast_heads=1,
-                 pk_rank=0, aregs=None, agree=False, seq=False):  # fmt: skip
+                 pk_rank=0, aregs=None, agree=False, seq=False, st=False):  # fmt: skip
         super().__init__()
         self.chunk = chunk
         self.N = N or 4 * d
@@ -186,19 +201,21 @@ class Lobe(nn.Module):
                     self.W_om.bias.mul_(0.01)
                 if hash and "recall" in self.modes:
                     self.W_m["recall"].weight.mul_(0.01)
-        self.seq = seq
+        self.seq, self.st = seq, st
+        assert not (st and pk[0]), "st: a plain fast code"
         if seq:
             assert fast_N or not (hash and self.modes), "seq needs the fast code apart (fast_N)"
             self.ln2 = nn.LayerNorm(d)
 
-    def compartment(self, mode, f, q, N, x, st):  # noqa: PLR0913
+    def compartment(self, mode, f, q, N, x, st, soft=(None, None)):  # noqa: PLR0913
         """One fast compartment over the sequence: delta_t = beta_t (u_t - F_{t-1} key_t),
         F_t = F_{t-1} + delta_t khat_t^T, read F_t q_t. f, q: the code and recall's query as
         (indices, values), each (B, T, k), over N units. On the GPU with uniform keys or forgotten
         counts the sparse kernel solves 16 steps at a time touching only the k rows of F a step
         selects, F carried updated in place (`sparse_delta`); otherwise each chunk is solved
         densely (`chunked`). st: (F (B, N, dv), use counts (B, N) or None, last code) or () or
-        None, as in forward. Returns the reads, u and the new state."""
+        None, as in forward. soft: the code's and the query's straight-through surrogates (B, T, N)
+        or None. Returns the reads, u and the new state."""
         u = self.W_u[mode](x)
         if not self.hash:  # the latch alone
             return u.new_zeros(()), u, None if st is None else ()
@@ -224,7 +241,8 @@ class Lobe(nn.Module):
         F0, n0 = (st[0], st[1]) if st else (None, None)
         if isinstance(F0, torch.Tensor) and F0.shape[1] < N:  # grown since the last call
             F0 = F0.repeat_interleave(N // F0.shape[1], 1)
-        gpu = (not self.usage or self.forget) and fv.is_cuda and fv.dtype == torch.float32
+        gpu = ((not self.usage or self.forget) and fv.is_cuda and fv.dtype == torch.float32
+               and soft[0] is None)  # fmt: skip
         int8 = gpu and self.state_bits == 8 and st is not None and not torch.is_grad_enabled()
         if isinstance(F0, tuple) and not int8:  # int8 rows and their scales, read in fp32
             F0 = F0[0].float() * F0[1].float()
@@ -244,6 +262,9 @@ class Lobe(nn.Module):
             R, Fm = sparse_delta(ki, kv, ri, rv, uw, beta, F0, shift, kh, keep=st is not None)
         else:
             key, read = dense(ki, kv, N), dense(ri, rv, N)
+            if soft[0] is not None:  # the forward unchanged, the gradient through every unit
+                sk, sr = soft if mode != "predict" else (F.pad(soft[0][:, :-1], (0, 0, 1, 0)), soft[0])
+                key, read = key + sk - sk.detach(), read + sr - sr.detach()
             if kh is not None:
                 khat = dense(ki, kh, N)
             elif self.usage:  # use counts so far, this step's included, at each active unit
@@ -301,17 +322,21 @@ class Lobe(nn.Module):
         if self.seq:  # the slow code runs last, on what this layer's other parts wrote
             out, ci = 0.0, None
         else:
-            c, ci = self.slow_code(x, fast_raw)
-            out = self.slow(c)
+            out, ci = self.slow_out(x, fast_raw)
         f = q = Nf = None
+        soft = (None, None)
         if nm and self.hash and self.grown:  # each unit's child by its splits' planes
             f = self.split(x, *self.W_f.code(x, self.fast_k))
             Nf, q = self.W_f.out_features << self.grown, None
         elif nm and self.hash:
+            af = None if self.W_f is None or isinstance(self.W_f, ProductKey) else self.W_f(x)
             f = (ci if self.W_f is None else self.W_f.code(x, self.fast_k)
-                 if isinstance(self.W_f, ProductKey) else code(self.W_f(x), self.fast_k, bits=self.bits))
+                 if af is None else code(af, self.fast_k, bits=self.bits))
             Nf = self.N if self.W_f is None else self.W_f.out_features
-            q = None if self.W_q is None else code(self.W_q(x), self.fast_k)
+            aq = None if self.W_q is None else self.W_q(x)
+            q = None if aq is None else code(aq, self.fast_k)
+            if self.st:
+                soft = tuple(None if a is None else F.normalize(F.relu(full(a)), dim=-1) for a in (af, aq))
         if self.grown != getattr(self, "_level", 0) and state and getattr(self, "_x_last", None) is not None:
             li, lv = self.split(self._x_last, *self.W_f.code(self._x_last, self.fast_k))  # the last key, regrown
             Bh = li.shape[0] * self.fast_heads
@@ -321,9 +346,8 @@ class Lobe(nn.Module):
             self._x_last, self._level = x[:, -1:].detach(), self.grown
         news, latch = [], None
         for i, mode in enumerate(self.modes):
-            R, u, nw = self.compartment(
-                mode, f, q, Nf, x, None if state is None else (state[i] if state else ())
-            )
+            R, u, nw = self.compartment(mode, f, q, Nf, x, None if state is None else (state[i] if state else ()),
+                                        soft)  # fmt: skip
             if self.agree and R.dim():
                 R = agree(R, self.W_m[mode].weight, self.W_ag, self.fast_heads)
             if self.latch and i == 0:
@@ -353,14 +377,14 @@ class Lobe(nn.Module):
             a = w.norm(dim=-1, keepdim=True)
             r = torch.cat([a.cos(), w * torch.sinc(a / math.pi)], -1)
             if self.exact:  # the nearest of 2I's 120 (straight-through): products stay in the group
-                g = _2I.to(r)
+                g = on(_2I, r)
                 r = r + (g[(r @ g.T).argmax(-1)] - r).detach()
             q = scan(r)
             if q0 is not None:
                 q = qmul(q0, q)
             q_last = q[:, -1:]
             if self.exact:  # the carried state back on its group element: exact at any length
-                g = _2I.to(q_last)
+                g = on(_2I, q_last)
                 q_last = g[(q_last @ g.T).argmax(-1)]
             out = out + self.W_r(rotation(q).flatten(2))
         b_last = None
@@ -368,7 +392,7 @@ class Lobe(nn.Module):
             p = torch.softmax(full(self.W_bs(x)).view(B, T, self.bregs, 4), -1)
             hard = F.one_hot(p.argmax(-1), 4).to(p.dtype)
             p = p + (hard - p).detach()
-            ab = _BOOL.to(p)
+            ab = on(_BOOL, p)
             a, b = p @ ab[:, 0], p @ ab[:, 1]
             b0 = state[nm][3] if state and len(state[nm]) > 3 else None
             sreg = lscan(a, b, b0)
@@ -384,19 +408,30 @@ class Lobe(nn.Module):
             out = out + self.W_ar[str(p)](xs.flatten(2))
         if self.seq:
             h, x2 = mixed(h, out, cv, self.ln2.weight, self.ln2.bias)
-            out = self.slow(self.slow_code(x2, fast_raw)[0])
+            out = self.slow_out(x2, fast_raw)[0]
         tail_state = (xin[:, xin.shape[1] - lag :], phi_last, q_last, b_last, a_last)
         if state is None:
             return h + out, None
         return h + out, (*news[:nm], tail_state, *news[nm:])
 
+    def slow_out(self, x, fast_raw):
+        """The slow compartment's output and the slow code's (indices, values) for a fast
+        compartment that shares it; dense and squared under bf16 autocast, one fused kernel each
+        way (`squared`)."""
+        if (self.raw and fast_raw and self.square and self.k >= self.N and x.is_cuda
+                and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16):
+            return squared(x, self.W_e.weight, self.W_e.bias, self.slow.weight), None
+        c, ci = self.slow_code(x, fast_raw)
+        return self.slow(c), ci
+
     def slow_code(self, x, fast_raw):
         """The slow code of x and, when it is selected by indices, (indices, values) for a fast
         compartment that shares it."""
+        if self.raw and fast_raw and self.k >= self.N:  # dense, in the products' dtype (bf16 under autocast)
+            a = self.W_e(x)
+            return (relu2(a) if self.square else F.relu(a)), None
         if self.raw and fast_raw:  # rectified, its k largest kept in place: no indices needed
             a = full(self.W_e(x))
-            if self.k >= self.N:
-                return (relu2(a) if self.square else F.relu(a)), None
             c = torch.where(a >= kth(a, self.k, self.bits), F.relu(a), 0.0)
             return (c.square() if self.square else c), None
         ci = code(self.W_e(x), self.k, not (self.raw and fast_raw), bits=self.bits)
@@ -532,7 +567,7 @@ _2I = _icosians()
 def rotation(q):
     """The rotation a unit quaternion applies, its 9 entries less the identity, halved: the same for
     q and -q, so the read sees the rotation, not the double cover's sign."""
-    return (q[..., :, None] * q[..., None, :]).flatten(-2) @ _ROT.to(q)
+    return (q[..., :, None] * q[..., None, :]).flatten(-2) @ on(_ROT, q)
 
 
 def rope(x, start=0):
@@ -845,7 +880,8 @@ class Net(nn.Module):
     """inp: vocabulary size (tokens) or feature width (vectors); out: logits a step. bidir: odd
     layers scan backward; last: the head reads the final step only. chain S: the output a mixture
     over S latent states (`Chain`); chain_bits: each output a Bernoulli (its logit returned), else
-    one categorical (log-probabilities returned); its carried state follows the layers'."""
+    one categorical (log-probabilities returned); its carried state follows the layers'. A layer
+    option given as a list is one value a layer."""
 
     def __init__(self, kind, inp, out, d=128, layers=4, tokens=True, bidir=False, last=False,
                  hash_from=0, chain=0, chain_bits=False, **kw):  # fmt: skip
@@ -853,7 +889,8 @@ class Net(nn.Module):
         self.bidir, self.last = bidir, last
         self.embed = Embedding(inp, d) if tokens else nn.Linear(inp, d)
         shared = {}  # RWKV-7's value residual: layer 0's values
-        self.layers = nn.ModuleList([KINDS[kind](d, **kw, **({"hash": False} if i < hash_from else {}),
+        self.layers = nn.ModuleList([KINDS[kind](d, **{k: v[i] if isinstance(v, list) else v for k, v in kw.items()},
+                                                 **({"hash": False} if i < hash_from else {}),
                                                  **({"shared": shared} if kind == "rwkv7" else {}))
                                      for i in range(layers)])  # fmt: skip
         self.ln = nn.LayerNorm(d)

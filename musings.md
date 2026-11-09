@@ -87,7 +87,14 @@ So the next levers are the degenerate statistics visible now.
     input, the network reads 0.045 worse without it while its memory is worth the same (log 48).
 23. Two hops compose at write time, not at the query. Rename's 0.62 is 0.96 on queries whose second
     pair came first and 0.14 (chance) on the rest: the upper layer stores a -> g(g(a)) when the
-    lower one already holds g(b). No read path tried learns the query-time chain (log 51).
+    lower one already holds g(b). No read path tried learns the query-time chain (log 51) until the
+    code is trained straight-through (24).
+24. The missing capability was a gradient, not a read path. The upper code's forward unchanged,
+    its backward through every unit, rename composes at the query on 5 seeds of 6 (0.96, either
+    order), reading by what layer 0 retrieved at the query, and only if that gradient reaches the
+    stream. On text the same gradient is 2,000 times the true one and uncorrelated with it: a
+    memory with every row written answers "what if I had read there" with unrelated content
+    (log 52).
 
 ## A training step
 
@@ -123,8 +130,10 @@ What the round points to next:
   (benchmarks.md), so the reset lead now holds at equal time. Deterministic since log 22.
 - Values keep paying about 0.005 a doubling: in int8, eight times today's values is 2.3 times
   today's bytes. A choice of budget, not a lever.
-- Reset trades against carried through window count and length (512 x 32: 1.716/1.541; 1,024 x
-  16: 1.723/1.531): a way to have both, more windows without shorter ones, is untried.
+- Reset trades against carried through window count and length (512 x 32: 1.710/1.532; 1,024 x
+  16: 1.714/1.518, the sequential block). The reset side is stream starts a step (a window's first
+  64 bytes), so a staggered carry, 16 starts a step continued with state, keeps the long windows'
+  reset and loses carried past 1,024 bytes to its 512-byte credit (log 52).
 - The collision noise (surprise 12): pairs sharing one or two addresses hold 40% of a write's
   overlap mass at chance compatibility. The read gated across the four memories, whose random
   collisions are mostly unshared (another memory shares one 20-25% of the time, 3.6-3.8 times
@@ -535,3 +544,17 @@ before it was built, against the candidate (1.718/1.524, seed 0; at d 512 1.553/
    fp32 (1.545/1.364) at a 3-11% shorter step. Prior: in-context composition in this layer is a
    write-time act; reading by a retrieved value is the capability it lacks, and the top-k code's
    missing gradient toward unselected addresses is the suspect.
+52. A third review's ranked list (design.md sections 5, 6, 8). Kept: the structure tests' upper
+   code straight-through (`st01`), which composes rename's two hops at the query on 5 seeds of 6 at
+   9,000 steps (0.959-0.966 against base's 0.633-0.640), needing its gradient through the stream;
+   on text it diverges, its gradient through unselected units unrelated stored content 2,000 times
+   the true gradient. The dense squared slow code in bf16 as one fused kernel each way (39.3 ms a
+   d 512 step against fp32's 51.3, the same loss), and the conv transformer in bf16 (35.3 ms, the
+   same loss): at equal precision the Lobe's step is 11% longer. Captured agents with quaternion
+   and Boolean registers. Null, each with its mechanism: Muon's momentum (the loss orders by the
+   weight on the step's own gradient, and 0.98 is unstable at 10,000 steps), the latch moved from
+   layer 0 to layer 3 (long integration moves between layers), its bias held at its start (more
+   long channels, no more worth), a staggered carry (the reset gain is stream starts), mod 35 at
+   more steps (no F_5 register counts; the controller maps 35 symbols to either residue alone).
+   Prior: a gradient that guesses at unselected addresses pays only where the memory's rows are
+   mostly empty; where every row is written, it is noise as large as the memory.

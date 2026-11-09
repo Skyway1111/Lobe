@@ -81,6 +81,8 @@ FLAGS = {
     "agree": {"agree": True},
     "seq": {"seq": True},  # the slow code after the memories and latch: a sequential block
     "chain2b": {"chain": 2, "chain_bits": True},  # output: a 2-state chain's mixture
+    "st": {"st": True},  # the fast code straight-through (backward as the code over every unit)
+    "st01": {"st": [False, True]},  # straight-through in layer 1 of 2 (the structure tests)
 }
 FLAGS |= {
     f"n{n}": {"N": n} for n in range(64, 8193, 4)
@@ -350,7 +352,8 @@ def text(
                + ("" if chunks == 8 else f"-ch{chunks}") + ("" if not jump else f"-jump{jump:g}")
                + ("" if d == 128 else f"-d{d}") + ("" if batch == 64 else f"-b{batch}")
                + ("" if T == 256 else f"-T{T}") + ("" if wd == 0.05 else f"-wd{wd:g}")
-               + ("" if layers == 4 else f"-L{layers}") + ("" if steps == 2500 else f"-s{steps}"))  # fmt: skip
+               + ("" if layers == 4 else f"-L{layers}") + ("" if steps == 2500 else f"-s{steps}")
+               + ("-amp" if AMP else ""))  # fmt: skip
         torch.save(net.state_dict(), DATA / f"{data}-{name}{tag}.pt")
 
 
@@ -528,8 +531,8 @@ class Actor:
         self.net = net
         self.graph = None
         self.reset()
-        if not example.is_cuda or any(layer.quats or layer.bregs for layer in net.layers):
-            return  # these paths copy CPU tables and cannot be captured
+        if not example.is_cuda:
+            return
         self.input = torch.empty_strided(
             example.shape, example.stride(), device=example.device, dtype=example.dtype
         ).copy_(example)

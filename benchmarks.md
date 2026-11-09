@@ -22,12 +22,23 @@ add, LayerNorm and the convolution's term as separate kernels cost 6.9% and 3.8%
 kernel each way (`layer.mixed`) removes most of it. Median of seven interleaved rounds of 10, the
 step with its optimizers.
 
-bf16 autocast (`--amp`) at d 512, the sequential candidate's graphed forward and backward: 45.5-50.1
-ms against 47.5-56.4 in fp32 with TF32, 3-11% shorter in each of three alternating process pairs
-(two graphs of different dtypes in one process fault, so pairs, not one process). The quality is
-fp32's (design.md section 6). Autocast keeps the slow code's (B, T, 2,264) activation in fp32
-around its bf16 products, so most of the slow code's 49% of the step is untouched; a fused bf16
-slow code (relu^2 as the product's epilogue, bf16 saved for the backward) is the remaining lever.
+bf16 autocast (`--amp`) at d 512, the sequential candidate's graphed forward and backward, median of
+seven rounds of 10, one graph a process (several graphs in one process fault): 33.55 ms with the
+dense squared slow code one fused kernel each way (`kernels.squared`: a GEMM with relu^2 as its
+epilogue, c saved in bf16, and the backward's product with 2 sqrt(c) as its epilogue), 34.81 with
+GEMM, the bf16 `relu2` kernel and GEMM, 41.1 with the activation in fp32 between bf16 products (as
+autocast left it), 45.70 in fp32 with TF32. Each repeats to 0.02 ms across processes. The whole
+step, as `tasks text` reports it: 39.3 ms against 51.3 in fp32; the conv transformer 35.3 against
+54.8 (its graphed forward and backward 30.2-36.0 against 51.8-55.7 over three process pairs). The
+quality is fp32's for both (design.md section 6). The fused kernel's tiles are fixed (128 x 128 x 32
+forward, 64 x 128 x 64 backward, timed at this shape), so runs repeat; inductor's max-autotune
+finds the same 0.6 ms a layer but picks its kernels by timing, and under the deterministic flag
+falls back to cuBLAS (2.89 ms a layer against the eager 2.82). Its gradients match fp32 as closely
+as the unfused bf16 path's (relative 0.017-0.022 against 0.018-0.023). fp32 runs keep cuBLAS and
+`relu2`, bit for bit.
+
+`relu2`'s backward writes dL/da to a new tensor rather than over a clone of dL/dy: the whole step
+7.80 to 7.67 ms at d 128 and 52.9 to 51.3 at d 512, the same arithmetic.
 
 Optional text `+lookahead`, five fast steps followed by a half average with the slow weights,
 adds no forward or backward passes. In paired 2,500-step research loops at d 128, both ordinary
@@ -135,7 +146,8 @@ an upper bound; the models are compared at equal steps.
 |---|---|---|---|---|---|
 | 40 (0.1M) | 4.4 ms | 9.7 | 14.9 | 24.2 | 20.9 |
 | 128 (0.9M) | 7.8 | 9.1 | 20.6 | 42.3 | 383 (dense solve over 1,024 slots) |
-| 512 (12.9M) | 52.1 | 54.8 | 95.0 | 229 | |
+| 512 (12.9M) | 51.3 | 54.8 | 95.0 | 229 | |
+| 512, bf16 | 39.3 | 35.3 | | | |
 
 Importance-sampled weight gradients (54% of tokens; not kept, code in git history) lengthen the d 512 step: the Lobe's
 from 52.2 to 55.8 ms, the conv transformer's from 54.6 to 57.5. In the transformer's kernels the
@@ -170,5 +182,8 @@ of allocated tensors and 88 MiB of reserved device memory to 16.55 MiB of recurr
 the batch. This is an execution-cache tradeoff, not smaller model state. Input strides are
 preserved for exact TF32 parity, and the captured step matches eager stepping exactly with F
 updated in place. Episodes start eagerly, and graph kernels read updated weights. Quaternion and
-Boolean-register configurations retain eager stepping because they copy CPU tables; affine
-registers are captured (their maps are integer pairs, no table).
+Boolean-register configurations are captured too: their constant tables (2I, the rotation map,
+the Boolean maps) are copied to the device once and cached (`layer.on`). At d 64, two layers, 256
+environments, the shared-code layer with quaternion, Boolean or mixed (quaternion, Boolean and
+affine) registers: 0.84-0.95 ms a captured step against 6.1-7.5 eager, outputs identical over 30
+steps.

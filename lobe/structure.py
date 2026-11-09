@@ -288,7 +288,7 @@ class Compose:
             mul = [[els.index(tuple(a[b[i]] for i in range(3))) for b in els] for a in els]
             self.mul, self.q = torch.tensor(mul, device=DEV), 6
         else:
-            self.q = {"parity": 2, "mod5": 5, "mod7": 7}[name]
+            self.q = 2 if name == "parity" else int(name[3:])  # modN
 
     def draw(self, B, T=64):
         x = torch.randint(self.q, (B, T), device=DEV)
@@ -466,27 +466,29 @@ class Recall:
 
 # ------------------------------------------------------------------ runner
 def job(args):
-    test, learner, seed, lr = args
+    test, learner, seed, lr, steps = args
+    kind = "compose" if test in ("parity", "s3") or test.startswith("mod") else test.rstrip("0123456789")
+    steps = steps or STEPS[kind]
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.manual_seed(seed)
     t0 = time.time()
-    if test in ("parity", "mod5", "mod7", "s3"):
+    if kind == "compose":
         t = Compose(test)
-        net = fit(make(learner, t.q, t.q, True), t.draw, STEPS["compose"], bce=False)
+        net = fit(make(learner, t.q, t.q, True), t.draw, steps, bce=False)
     elif test == "combine":
         t = Combine()
-        net = fit(make(learner, 1 + t.OPS + t.SYMBOLS, 8, True), t.draw, STEPS[test], bce=True)
-    elif test.startswith("recall"):
+        net = fit(make(learner, 1 + t.OPS + t.SYMBOLS, 8, True), t.draw, steps, bce=True)
+    elif kind == "recall":
         t = Recall(int(test[6:]))
         net = fit(
-            make(learner, 2 * t.KEYS, 2 * t.KEYS, True), t.draw, STEPS["recall"], bce=False, lr=lr
+            make(learner, 2 * t.KEYS, 2 * t.KEYS, True), t.draw, steps, bce=False, lr=lr
         )
     elif test == "rename":
         t = Rename()
-        net = fit(make(learner, 12, 8, False), t.draw, STEPS[test], bce=True)
+        net = fit(make(learner, 12, 8, False), t.draw, steps, bce=True)
     else:
         t = Increment()
-        net = fit(make(learner, 5, 1, False), t.draw, STEPS[test], bce=True)
+        net = fit(make(learner, 5, 1, False), t.draw, steps, bce=True)
     return test, learner, seed, params(net), t.score(net), time.time() - t0
 
 
@@ -521,9 +523,10 @@ if __name__ == "__main__":
     p.add_argument("--seeds", type=int, default=1)
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--lr", type=float, default=LR, help="recall's learning rate")
+    p.add_argument("--steps", type=int, help="every test's steps (default STEPS)")
     a = p.parse_args()
     t0 = time.time()
-    jobs = [(t, ln, s, a.lr) for t in a.tests for ln in a.learners for s in range(a.seeds)]
+    jobs = [(t, ln, s, a.lr, a.steps) for t in a.tests for ln in a.learners for s in range(a.seeds)]
     results: dict = {t: {} for t in a.tests}
     ctx = mp.get_context("spawn")
     slots = ctx.Queue()
