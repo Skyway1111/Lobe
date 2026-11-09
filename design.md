@@ -804,26 +804,31 @@ compressed weights), its leaderboard trained 10 minutes on 8 H100s. Its data is 
 document after a 0 byte for its BOS, scored but not counted, as its BOS token is), 151,080,891 in
 validation, equal to the challenge's own count; `fineweb-sp1024` reads the tokens, each standing
 for its piece's bytes. Scored on the whole validation set carried (32 streams), the artifact
-`pack`'s int8 rows and lzma plus `lobe/*.py`. On the 5080, about 10 minutes each, one seed, the
-TinyStories candidate at 3e-3:
+`pack`'s rows rounded to the most bits that fit the cap (8 here) and lzma'd, plus `lobe/*.py`. On
+the 5080, 10 minutes each (`--minutes`), one seed, the TinyStories candidate at 3e-3:
 
 | | steps | bits a byte, packed | artifact |
 |---|---|---|---|
 | Lobe on bytes (12.9M) | 15,000 x 16 x 1,024 bytes, 39.3 ms | 1.4201 | 12.13 MB |
 | the challenge's baseline transformer (17.1M, sp1024), its 524,288-token batch | 518, 1,159 ms | 1.4696 | 10.32 MB |
 | the same at 131,072 tokens | 1,773, 339 ms | 1.3797 | 14.74 MB |
-| Lobe on sp1024 (13.7M) | 15,000 x 16 x 1,024 tokens, 41.4 ms (10.4 min) | 1.3618 | 12.90 MB |
+| Lobe on sp1024 (13.7M) | 14,499 x 16 x 1,024 tokens, 41.4 ms | 1.3641 | 12.90 MB |
 
-On the same tokens the Lobe leads the transformer by 0.018; on bytes it trails by 0.040. A token
+On the same tokens the Lobe leads the transformer by 0.016 (1.3618 at 15,000 steps, 10.4 minutes);
+on bytes it trails by 0.040. A token
 stands for 2.44 bytes at nearly the byte step's cost, so in equal time the token Lobe reads 2.4
 times the text (about 600M bytes against 246M). Hypothesis: the read rate, not the 2.4-times-longer
-window, is the token input's 0.058; the check is the byte Lobe at 2.4 times the steps. The
+window, is the token input's 0.056; the check is the byte Lobe at 2.4 times the steps. Doubling the
+batch doubles the step (83.4 ms at 32 x 1,024): 16 x 1,024 already fills the card. A larger
+vocabulary carries more text a position: `vocabulary` trains an sp4096 BPE on the first 100,000
+training documents, identity-normalized and so lossless on the decoded bytes (validation rebuilt
+from its pieces byte for byte, 151,080,891 counted), 3.32 bytes a token against sp1024's 2.44. The
 baseline's step on 8 H100s is 43.5 ms (13,780 steps, 1.2244 packed): the challenge's budget is 26.6
 times this card's 10 minutes, so its leaderboard numbers are not reachable here in 10. Rounding
 weights costs the trained token Lobe (first 4M validation tokens, paired) nothing at 8 bits, 0.0015
 at 6, 0.0065 at 5 and 0.032 at 4 (lzma'd weights 12.7, 9.4, 7.9 and 6.0 MB): at 6 bits 16 MB holds
-about 21M parameters. Untried: a larger model in longer runs, quantization-aware training, rates
-and batch on this data.
+about 21M parameters. Untried: sp4096, a larger model in longer runs, quantization-aware
+training, rates and the training window on this data.
 
 **Trials.** Section 1's table holds the current layer's. On the earlier two-code layer at 2e-3
 (1.901 carried), choices the current layer keeps: no phase rings 1.829 (rings 4 of 16: 1.846);

@@ -19,6 +19,7 @@ import codecs
 import gzip
 import http.server
 import io
+import itertools
 import lzma
 import math
 import time
@@ -270,45 +271,87 @@ def stories(path):
     return torch.frombuffer(bytearray(b"".join(b"\0" + s.strip() for s in raw if s.strip())), dtype=torch.uint8)
 
 
-def fineweb(split, tokens=False):
-    """Parameter golf's FineWeb (`data/fineweb`: its sp1024 shards and vocabulary) as (sequence, the
-    bytes each position stands for as a target). Bytes: decoded to the bytes its bits per byte
-    counts, each document after a 0 byte (its BOS, the space SentencePiece puts after it dropped),
-    cached as `<split>.bytes`; the 0 bytes stand for none. tokens: the sp1024 ids (int16), each
-    standing for its piece's bytes as the challenge counts them."""
-    pieces = [ln.split("\t")[0] for ln in (DATA / "fineweb" / "fineweb_1024_bpe.vocab").open(encoding="utf-8")]
-    tab = [b"", b"\0", b"", b""] + [bytes([i]) for i in range(256)] + [p.replace("▁", " ").encode() for p in pieces[260:]]
-    space = np.array([i >= 260 and p.startswith("▁") for i, p in enumerate(pieces)])
-    ln = np.array([len(b) for b in tab])
-    shards = sorted((DATA / "fineweb").glob(f"fineweb_{split}_*.bin"))
-    if tokens:
-        t = np.concatenate([np.fromfile(f, "<i2", offset=1024) for f in shards])
-        ti = t.astype(np.int64)
-        w = np.where(ti == 1, 0, ln[ti] - (space[ti] & np.r_[False, ti[:-1] < 4]))  # the BOS has no bytes
-        return torch.from_numpy(t), torch.from_numpy(w.astype(np.uint8))
-    out = DATA / "fineweb" / f"{split}.bytes"
+def pieces(vocab):
+    """A FineWeb SentencePiece vocabulary's pieces as their bytes, the BOS (id 1) as a 0 byte."""
+    p = [ln.split("\t")[0] for ln in (DATA / "fineweb" / f"fineweb_{vocab}_bpe.vocab").open(encoding="utf-8")]
+    assert p[4] == "<0x00>" and p[259] == "<0xFF>", "byte pieces at 4-259"
+    return [b"", b"\0", b"", b""] + [bytes([i]) for i in range(256)] + [x.replace("\u2581", " ").encode() for x in p[260:]]
+
+
+def fineweb(split, vocab=0):
+    """Parameter golf's FineWeb (`data/fineweb`) as bytes (vocab 0) or SentencePiece ids (int16).
+    sp1024 is the challenge's, its shards `fineweb_<split>_*.bin`, from which the bytes are decoded
+    once (`<split>.bytes`, each document after a 0 byte for its BOS); other vocabularies are built
+    from those bytes (`vocabulary`)."""
+    d = DATA / "fineweb"
+    shards = sorted(d.glob(f"fineweb_{split}_*.bin"))
+    if vocab == 1024:
+        return torch.from_numpy(np.concatenate([np.fromfile(f, "<i2", offset=1024) for f in shards]))
+    if vocab:
+        if not (d / f"sp{vocab}-{split}.bin").exists():
+            vocabulary(vocab)
+        return torch.from_numpy(np.fromfile(d / f"sp{vocab}-{split}.bin", np.int16))
+    out = d / f"{split}.bytes"
     if not out.exists():
+        tab = pieces(1024)
+        ln = np.array([len(b) for b in tab])
         off, flat = np.cumsum(ln) - ln, np.frombuffer(b"".join(tab), np.uint8)
         with out.open("wb") as f:
             for shard in shards:
                 t = np.fromfile(shard, "<u2", offset=1024).astype(np.int64)
-                drop = space[t] & np.r_[False, t[:-1] < 4]  # a piece's leading space after a control token
-                s, n = off[t] + drop, ln[t] - drop
-                f.write(flat[np.repeat(s - np.cumsum(n) + n, n) + np.arange(n.sum())].tobytes())
-    b = torch.from_numpy(np.fromfile(out, np.uint8))
-    return b, b != 0
+                n = ln[t]
+                f.write(flat[np.repeat(off[t] - np.cumsum(n) + n, n) + np.arange(n.sum())].tobytes())
+    return torch.from_numpy(np.fromfile(out, np.uint8))
+
+
+def weights(seq, vocab):
+    """The bytes each position of a FineWeb sequence stands for as a target, as the challenge counts
+    them: a piece's bytes, a document's BOS (token 1, or its 0 byte) none."""
+    if not vocab:
+        return seq != 0
+    ln = torch.tensor([len(b) for b in pieces(vocab)], dtype=torch.uint8)
+    ln[1] = 0
+    return ln[seq.int()]
+
+
+def vocabulary(V):
+    """An sp<V> BPE (`fineweb_<V>_bpe.model`) trained on FineWeb's first 100,000 training documents'
+    bytes, lossless on them (identity normalization, whitespace kept, no dummy prefix), and each
+    split encoded with it as int16 ids, a BOS (1) before each document (`sp<V>-<split>.bin`)."""
+    import sentencepiece as spm  # only to build a vocabulary
+
+    prefix = DATA / "fineweb" / f"fineweb_{V}_bpe"
+
+    def docs(split):
+        b = fineweb(split).numpy()
+        cut = np.r_[np.flatnonzero(b == 0), len(b)]
+        return (b[i + 1 : j].tobytes().decode() for i, j in zip(cut[:-1], cut[1:], strict=True))
+
+    if not prefix.with_suffix(".model").exists():
+        spm.SentencePieceTrainer.train(
+            sentence_iterator=itertools.islice(docs("train"), 100_000), model_prefix=str(prefix), model_type="bpe",
+            vocab_size=V, character_coverage=0.999, byte_fallback=True, split_digits=True,
+            normalization_rule_name="identity", remove_extra_whitespaces=False, add_dummy_prefix=False,
+            max_sentence_length=1 << 20, pad_id=0, bos_id=1, eos_id=2, unk_id=3, minloglevel=2)  # fmt: skip
+    sp = spm.SentencePieceProcessor(model_file=str(prefix.with_suffix(".model")))
+    for split in ("val", "train"):
+        with (DATA / "fineweb" / f"sp{V}-{split}.bin").open("wb") as f:
+            for batch in itertools.batched(docs(split), 20_000):
+                ids = sp.encode(list(batch), num_threads=8)
+                f.write(np.concatenate([np.r_[1, x] for x in ids]).astype(np.int16).tobytes())
 
 
 def corpus(name):
     """(train, validation, vocabulary, the bytes each validation position stands for as a target,
     None for one each): enwik8's raw bytes split at 90M with the next 1M for validation;
     TinyStories V2, its validation file's first 1M; FineWeb's 50,000 validation documents whole,
-    as bytes (`fineweb`) or the challenge's sp1024 tokens (`fineweb-sp1024`); or Shakespeare's
-    characters split 9:1. Training sequences are on the device in their stored width."""
+    as bytes (`fineweb`) or SentencePiece tokens (`fineweb-sp1024`, the challenge's; `-sp<V>`, any
+    `vocabulary`); or Shakespeare's characters split 9:1. Training sequences are on the device in
+    their stored width."""
     if name.startswith("fineweb"):
-        sp = name == "fineweb-sp1024"
-        (tr, _), (va, w) = fineweb("train", sp), fineweb("val", sp)
-        return tr.to(DEV), va.to(DEV), 1024 if sp else 256, w.to(DEV)
+        vocab = int(name.partition("-sp")[2] or 0)
+        va = fineweb("val", vocab)
+        return fineweb("train", vocab).to(DEV), va.to(DEV), vocab or 256, weights(va, vocab).to(DEV)
     if name == "enwik8":
         raw = torch.frombuffer(bytearray((DATA / "enwik8").read_bytes()[:91_000_000]), dtype=torch.uint8)
         return raw[:90_000_000].to(DEV), raw[90_000_000:].long().to(DEV), 256, None
@@ -336,12 +379,14 @@ def text(
     jump=0.0,
     window=256,
     wd=0.05,
+    minutes=None,
 ):
     """Each learner on the same draws; a carried one trains on `chunks` consecutive chunks of T a
     stream and is validated as 16 contiguous streams with its state kept. jump: the chance a stream
     moves to a random place at a chunk's start, its state kept, so a context switch is seen in
     training. window: the validation windows and chunks, apart from the training span T. wd: weight
-    decay."""
+    decay. minutes: the steps set from the step time at step 100, for that much training. Parameter
+    golf's data: every score is the packed artifact's."""
     tr, va, V, w = corpus(data)
     golf = w is not None  # parameter golf's bits per byte, on its whole validation set
     v, wv = va[:1_000_001], (w[:1_000_001] if golf else None)  # the curve's, and FineWeb's reset score
@@ -358,7 +403,8 @@ def text(
         g = torch.Generator(device=DEV).manual_seed(seed)
         held = carry and chunks > 1  # a state carried between training steps
         t0, chunk, curve, graph = time.time(), 0, [], None
-        for s in range(steps):
+        s = 0
+        while s < steps:
             for opt in opts:
                 cosine(opt, s, steps, lr)
             start = chunk == 0
@@ -387,29 +433,29 @@ def text(
                     t50 = time.time()
                 else:
                     per = (time.time() - t50) / 49
+                    steps = round(minutes * 60 / per) if minutes else steps  # before the cosine reads it
                     print(f"  {name}: {per * 1000:.2f} ms a step, projected {per * steps / 60:.1f} min",
                           flush=True)  # fmt: skip
             if s + 1 in EVAL:
                 curve.append((s + 1, contiguous(net, v, window, w=wv) if carry else validate(net, v, window, wv)))
                 net.train()
+            s += 1
         del graph
         torch.cuda.empty_cache()  # the graph's private pool, for the evaluations
         wall = time.time() - t0
-        line = (
-            f"{data} {name:20s} lr {lr:g} seed {seed} d {d} batch {batch} {params(net):8d} params: "
-            f"reset {validate(net, v if golf else va, window, wv):.4f}"
-        )  # FineWeb: reset on its first 1M, the carried score (the one golf counts) on all of it
+        torch.save(net.state_dict(), checkpoint(data, name, lr, seed, chunks, jump, d, batch, T, wd, layers, steps))
+        line = f"{data} {name:20s} lr {lr:g} seed {seed} d {d} batch {batch} {params(net):8d} params, {steps} steps: "
+        if golf:  # the artifact parameter golf counts: the packed weights and the code that reads them
+            code = sum(len(f.read_bytes()) for f in Path(__file__).parent.glob("*.py"))
+            blob, bits, dq = pack(net, 16_000_000 - code)
+            net.load_state_dict(dq)
+            line += f"packed at {bits} bits {len(blob):,} + code {code:,} = {len(blob) + code:,} bytes"
+            line += " (OVER THE CAP), " if len(blob) + code > 16_000_000 else ", "
+        line += f"reset {validate(net, v if golf else va, window, wv):.4f}"  # FineWeb: on its first 1M
         if carry or kind == "lobe":
             line += f", carried {contiguous(net, va, window, streams, w):.4f}"
         print(f"{line} bits a byte, {wall / 60:.1f} min; at steps "
               + ", ".join(f"{a} {b:.3f}" for a, b in curve), flush=True)  # fmt: skip
-        torch.save(net.state_dict(), checkpoint(data, name, lr, seed, chunks, jump, d, batch, T, wd, layers, steps))
-        if golf:  # the artifact parameter golf counts: the packed weights and the code that reads them
-            blob, dq = pack(net)
-            net.load_state_dict(dq)
-            code = sum(len(f.read_bytes()) for f in Path(__file__).parent.glob("*.py"))
-            print(f"  packed {len(blob):,} bytes + code {code:,} = {len(blob) + code:,}: carried "
-                  f"{contiguous(net, va, window, streams, w):.4f} bits a byte", flush=True)  # fmt: skip
 
 
 def checkpoint(data, name, lr=2e-3, seed=0, chunks=8, jump=0.0, d=128, batch=64, T=256, wd=0.05, layers=4,
@@ -539,23 +585,27 @@ def contiguous(net, va, T, streams=16, w=None):
     return per_byte(tot.item(), streams * per * T, w)
 
 
-def pack(net):
-    """Parameter golf's artifact: tensors of 65,536 or more int8 a row (scale its largest
-    magnitude / 127), the rest fp16, lzma'd. Returns (its bytes, the state dict it decodes to)."""
-    sd, q = net.state_dict(), {}
-    for k, t in sd.items():
-        t = t.detach().float().cpu()
-        if t.numel() >= 65536:
-            r = t.reshape(-1, t.shape[-1])
-            s = r.abs().amax(1, keepdim=True).clamp_min(1e-12) / 127
-            q[k] = ((r / s).round().to(torch.int8), s.half())
-        else:
-            q[k] = t.half()
-    buf = io.BytesIO()
-    torch.save(q, buf)
-    dq = {k: (v[0] * v[1].float() if isinstance(v, tuple) else v.float()).view(sd[k].shape).to(sd[k])
-          for k, v in q.items()}  # fmt: skip
-    return lzma.compress(buf.getvalue(), preset=9 | lzma.PRESET_EXTREME), dq
+def pack(net, cap):
+    """Parameter golf's artifact: tensors of 65,536 or more rounded a row to the most bits, 8 down
+    to 4, whose lzma'd whole fits `cap` bytes (the scale the row's largest magnitude), the rest
+    fp16. Returns (its bytes, the bits, the state dict it decodes to)."""
+    sd = {k: t.detach().float().cpu() for k, t in net.state_dict().items()}
+    for bits in range(8, 3, -1):
+        m, q = 2 ** (bits - 1) - 1, {}
+        for k, t in sd.items():
+            if t.numel() >= 65536:
+                r = t.reshape(-1, t.shape[-1])
+                s = r.abs().amax(1, keepdim=True).clamp_min(1e-12) / m
+                q[k] = ((r / s).round().to(torch.int8), s.half())
+            else:
+                q[k] = t.half()
+        buf = io.BytesIO()
+        torch.save(q, buf)
+        blob = lzma.compress(buf.getvalue(), preset=9 | lzma.PRESET_EXTREME)
+        if len(blob) <= cap:
+            break
+    dq = {k: (v[0] * v[1].float() if isinstance(v, tuple) else v).view(sd[k].shape).to(DEV) for k, v in q.items()}
+    return blob, bits, dq
 
 
 @torch.no_grad()
@@ -820,7 +870,7 @@ if __name__ == "__main__":
     p.add_argument("--temp", type=float, default=0.8, help="write: sampling temperature")
     p.add_argument("--top", type=float, default=0.95, help="write: nucleus mass")
     p.add_argument("--port", type=int, default=8000, help="serve: the page's port")
-    p.add_argument("--minutes", default="?", help="serve: the training time the page states")
+    p.add_argument("--minutes", type=float, help="text: train this long (steps from the step time); serve: the page states it")
     a = p.parse_args()
     AMP = a.amp
     if a.cpu:  # compiling for the CPU needs a C++ compiler; eager decodes at 4 ms a byte
@@ -840,6 +890,7 @@ if __name__ == "__main__":
             wd=a.wd,
             layers=a.layers,
             steps=a.steps,
+            minutes=a.minutes,
         )
     elif a.task == "persist":
         persist(a.names, a.data, lr=a.lr, jump=a.jump, d=a.d, layers=a.layers)
@@ -849,7 +900,7 @@ if __name__ == "__main__":
         if a.task == "write":
             write(a.names[0], a.data, a.prompt, a.n, temp=a.temp, top=a.top, **tag)
         else:
-            serve(a.names[0], a.data, a.port, a.minutes, **tag)
+            serve(a.names[0], a.data, a.port, f"{a.minutes:g}" if a.minutes else "?", **tag)
     elif a.task == "mnist":
         mnist(a.names, seed=a.seed)
     else:

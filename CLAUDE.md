@@ -47,7 +47,7 @@ Run from the repository root. Text and agent runs print their projected minutes 
 
 ## Data
 
-`data/` is untracked. Text: `enwik8` (Hutter Prize, unzipped), `shakespeare.txt` and TinyStories V2 (`tinystories/train.txt`, `valid.txt`, from huggingface.co/datasets/roneneldan/TinyStories). Parameter golf's FineWeb in `fineweb/`: its sp1024 shards `fineweb_{train,val}_*.bin` and `fineweb_1024_bpe.vocab` (huggingface.co/datasets/willdepueoai/parameter-golf, `datasets/`); `fineweb` decodes them to bytes once. Images:
+`data/` is untracked. Text: `enwik8` (Hutter Prize, unzipped), `shakespeare.txt` and TinyStories V2 (`tinystories/train.txt`, `valid.txt`, from huggingface.co/datasets/roneneldan/TinyStories). Parameter golf's FineWeb in `fineweb/`: its sp1024 shards `fineweb_{train,val}_*.bin` and `fineweb_1024_bpe.vocab` (huggingface.co/datasets/willdepueoai/parameter-golf, `datasets/`); `fineweb` decodes them to bytes once; `--data fineweb-sp<V>` builds an sp<V> vocabulary from those bytes on first use (`vocabulary`, needs `sentencepiece`). Images:
 MNIST's four `*-idx*-ubyte.gz` files. Text runs save `<data>-<learner>.pt` checkpoints there,
 which `persist`, `write` and `serve` load; `data/research-nov7/` holds design.md's raw runs.
 
