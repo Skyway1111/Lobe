@@ -44,6 +44,8 @@ So the next levers are the degenerate statistics visible now.
    than size; the Lobe's per-channel write gate helps only when it depends on the input.
 10. The latch, built as a gated integrator, trains into a local mixer: median time constant 4
     steps in every layer. With the convolution, the two strongest parts mix the last few bytes.
+    Under the sequential block the top layer's is also a long integrator: 42 of its 128 channels
+    hold past 64 steps, its largest outputs, worth 0.083 bits (log 51).
 11. Longer gradient spans help (0.011 carried) but not as predicted: writes do not learn to last,
     and the harmful half of writes stays. The two layers' memories instead learn to cover for each
     other. Surprise 2 is not what keeps writes harmful.
@@ -83,6 +85,9 @@ So the next levers are the degenerate statistics visible now.
     and with steps, the first change that does (log 42).
 22. An exact helper fed in starves the slow weights. Trained with a match model's prediction as
     input, the network reads 0.045 worse without it while its memory is worth the same (log 48).
+23. Two hops compose at write time, not at the query. Rename's 0.62 is 0.96 on queries whose second
+    pair came first and 0.14 (chance) on the rest: the upper layer stores a -> g(g(a)) when the
+    lower one already holds g(b). No read path tried learns the query-time chain (log 51).
 
 ## A training step
 
@@ -517,3 +522,16 @@ before it was built, against the candidate (1.718/1.524, seed 0; at d 512 1.553/
    weights grow (4.4-9.7 against 0.6-2.7). Kept as the default (design.md section 8). Prior: a part
    that cannot help, read at full weight from the start, lends its random state to an inexact fit;
    started unread, it is read only once its state pays, and reading does the routing.
+51. Two outside reviews' mechanisms probed before building (design.md sections 5, 6 and 8). Rename's
+   two hops split by the order of the pairs: 0.95-0.97 when b's own pair came first, 0.13-0.16
+   when it came after, and 0.04 in both with layer 0's read zeroed at the pairs, so the composite is
+   written as the data arrives; a separate write key, a read addressed by the lower read and wider
+   codes all leave the late-pair queries at chance. Refuted on the trained models: increment's
+   early-bit band as the convolution's lag (the same at widths 2, 4, 8); a linear readout unable to
+   decode composite moduli (mod 6 and 15 exact on the three primes' bank; mod 35 not learned); the
+   latch's slow channels starved by the gate's scale (layer 3's 42 past 64 steps are its largest,
+   worth 0.083); layer 2's read invalidating layer 3's keys (it moves 8% of them, 0.014 bits on an
+   exact repeat). No part's stream gradient is noise as the dense key's was. bf16 at d 512 reads as
+   fp32 (1.545/1.364) at a 3-11% shorter step. Prior: in-context composition in this layer is a
+   write-time act; reading by a retrieved value is the capability it lacks, and the top-k code's
+   missing gradient toward unselected addresses is the suspect.

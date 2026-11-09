@@ -22,6 +22,13 @@ add, LayerNorm and the convolution's term as separate kernels cost 6.9% and 3.8%
 kernel each way (`layer.mixed`) removes most of it. Median of seven interleaved rounds of 10, the
 step with its optimizers.
 
+bf16 autocast (`--amp`) at d 512, the sequential candidate's graphed forward and backward: 45.5-50.1
+ms against 47.5-56.4 in fp32 with TF32, 3-11% shorter in each of three alternating process pairs
+(two graphs of different dtypes in one process fault, so pairs, not one process). The quality is
+fp32's (design.md section 6). Autocast keeps the slow code's (B, T, 2,264) activation in fp32
+around its bf16 products, so most of the slow code's 49% of the step is untouched; a fused bf16
+slow code (relu^2 as the product's epilogue, bf16 saved for the backward) is the remaining lever.
+
 Optional text `+lookahead`, five fast steps followed by a half average with the slow weights,
 adds no forward or backward passes. In paired 2,500-step research loops at d 128, both ordinary
 updates and Lookahead take 20.0-20.1 s, excluding validation and forward/backward capture.

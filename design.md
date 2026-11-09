@@ -419,7 +419,12 @@ overlap sum_s (k_t . f_s)^2 with the last 255 reads, moves their ratio.
   they cover for each other twice as much (zeroing both costs 0.076 more than zeroing each, against
   0.038), so either alone looks less critical (layer 2 0.180 against 0.211). The latch is a local
   mixer, not a long memory: its time constants have median 4 steps in every layer, at most 4% past
-  256, under either span, and layer 0's is worth 0.22-0.30 bits.
+  256, under either span, and layer 0's is worth 0.22-0.30 bits. In the sequential candidate the
+  top layer's is both: each channel's median 1/g over validation tokens is 4.3, 8.4, 4.9 and 21.9
+  in layers 0-3 (the gate biases alone 4.3-5.4, from 16 at the start), and layer 3's 42 channels of
+  128 past 64 steps have the largest outputs (RMS 3.2 against 2.0-2.4), 42% of its read energy and
+  0.083 bits zeroed (layer 1's 28: 0.039). Slow channels are not starved by the gate's scale (an
+  outside review's hypothesis); layer 0's latch is read through a gate averaging 0.14.
 - Several independent memories a layer (`fast_heads`: each its own product key, values
   (fast_dv / heads wide) and rate, folded into the kernel's batch), against the 2,048 x 16
   candidate (1.744-1.746 and 1.552-1.556 with 1,024-byte spans), equal parameters:
@@ -634,7 +639,11 @@ zeroed 1.857/1.818, the sparse model's 1.857/1.820: the gap outside the memory c
 remains against the sparse model trained the same way (1.726/1.535) is the dense memory, worth
 0.006/0.014 less once its key cannot shape the stream (0.125/0.269 against 0.130/0.283). The sparse
 key's stream gradient is worth 0.003/0.003, all through its memory: top-k confines the key's
-gradient, as its work, to the addresses it reads. The sparse-path curve passes the conv
+gradient, as its work, to the addresses it reads. No other reader of the stream is such a source
+(the sequential candidate, 8 batches): each part's share of the lower layers' weight gradient (latch
+value 0.22-0.28, latch gate 0.19-0.25, read gates 0.10-0.15, values 0.13-0.15, write rate 0.10-0.12,
+key 0.03-0.05, slow code 0.66-0.71) has batch-to-batch coherence 0.02-0.16 against the true
+gradient's 0.11-0.12, the key least (0.02-0.03); that gradient is itself about 89% noise a batch. The sparse-path curve passes the conv
 transformer's final loss at about step 1,100, 2.3 times fewer bytes (the plain transformer's at
 730). The dense path's crossing step is unmeasured. Within a window the transformer gains nothing past 64 bytes (positions 128-256: 1.859);
 the earlier Lobe read 1.769 at every position of a window, carried, so its memory lead was not
@@ -740,7 +749,10 @@ compatible share of their overlap with past writes (0.255 against 0.257 in layer
 (every read zeroed: 0.142/0.299 against 0.141/0.299) changes: different addresses, no better.
 Hypothesis: the latch, a local mixer of about 4 steps, gives the keys nothing the convolution's 4
 bytes and the lower layers' latches have not; the check is the cascade with the convolution's term
-taken off the memories' input. Not kept.
+taken off the memories' input. Not kept. Layer 2's read moves layer 3's addresses less: zeroed, it
+leaves 0.918 of them; on a passage repeated 1,024 bytes on, layer 3 keeps 0.920 of its pass-1
+addresses (layer 2 0.983), and keyed as if layer 2 had read as on pass 1 (0.979 kept) the repeat
+reads 1.1533 bits against 1.1676: a pass-invariant key is worth at most 0.014 on exact repeats.
 
 **Trials.** Section 1's table holds the current layer's. On the earlier two-code layer at 2e-3
 (1.901 carried), choices the current layer keeps: no phase rings 1.829 (rings 4 of 16: 1.846);
@@ -1019,7 +1031,9 @@ helpful on independent text. Parameter distance is a diagnostic, not an optimali
 **Wall per multiply-add.** At the candidate's shape (16 x 1,024 bytes) a training step replayed
 as one CUDA graph is 7.78 ms against the conv transformer's 9.07 at its 64 x 256 (benchmarks.md),
 14% shorter, and reads 1.718-1.723 reset against 1.747: the Lobe leads in quality and in time a
-step. At 12.9M the steps are 52.1 and 54.8 ms. Eager, the Lobe's step is bound by launching its
+step. At 12.9M the steps are 52.1 and 54.8 ms. In bf16 (`--amp`; codes, solve and turns kept fp32)
+the 12.9M sequential candidate reads 1.545/1.364, fp32's to three places, at a 3-11% shorter step
+(benchmarks.md); the conv transformer in bf16 is unmeasured. Eager, the Lobe's step is bound by launching its
 smaller kernels (13.13 ms against 10.34). Sparse slow reads may reduce backward work at larger N. The
 hidden matrices' weight-gradient GEMMs are 0.96 ms of the step (24.7 GFLOP). Of their gradients
 sum_i delta_i x_i^T, the exact token-mean term n mean(delta) mean(x)^T holds 22% of the energy
@@ -1120,7 +1134,9 @@ Where the learner fails (`lobe2`, seed 0, 2,048 queries a split): the demonstrat
 whole answer on 84% of increment queries, and there it is right on 0.58 at 8 bits and 0.46 at 32.
 Its errors sit in the first three bits (0.76-0.83 right, later bits 0.94-0.95), and a bit is right
 given the earlier ones on 0.99-1.00 from the twelfth on: execution does not drift, the rule is
-misidentified at the start, and the fall from 8 to 32 bits is the tail's 1% a bit. 37-47% of its
+misidentified at the start, and the fall from 8 to 32 bits is the tail's 1% a bit. The band is not
+the convolution reaching into the second demonstration: at widths 2, 4 and 8 bits 0-3 read
+0.82-0.84 / 0.74-0.77 / 0.79-0.85 / 0.88-0.91 alike (2 seeds each), and held-out rules show no band. 37-47% of its
 whole outputs are no rule's that fits both demonstrations. One program inferred from the
 demonstrations and executed (an outside review's proposal, with a learned proposer over a bounded
 library) would remove those, but its candidates would be this task's family of rules, the
@@ -1194,8 +1210,16 @@ predicted, trained at length 64; 3 seeds.
 What this shows. The trained Lobe is not a lookup: it answers held-out combinations as a
 transformer with more parameters does, where lookups answer none. It composes a map written in
 context with itself, on symbols it never saw, at three times the transformer's rate at either
-size, which answers two hops like lookup: each layer's predict compartment binds a to g(a), and
-the second reads with the first's answer. From two demonstrations it runs increment at 32 bits on
+size, which answers two hops like lookup, but only as the pairs arrive: two hops are right on
+0.95-0.97 of queries when b = g(a)'s own pair precedes a's and on 0.13-0.16 when it follows (chance
+0.17), fixed points 0.98, every seed of 3 (1/6 + 5/6 x 0.55 = 0.62). With layer 0's predict read
+zeroed at the pairs alone, two hops read 0.04 in both orders: when (a, b) arrives, layer 0 reads
+b -> g(b) and layer 1 binds a -> g(g(a)), the composite written, never chained at the query. Not
+opened by a separate write-key projection in layer 1 (0.606-0.608), a read code also addressed by
+layer 0's read (0.605-0.610) or 32 of 128 active units (0.607-0.611); the late-pair queries stay at
+0.11-0.13 in each. Hypothesis: a top-k code has no gradient toward an address it did not select, so
+no read learns to reach b's row; the check is a dense key in layer 1. From two demonstrations it
+runs increment at 32 bits on
 0.35-0.43 of queries, against 0.27 for the transformer and 0.10 for lookup, and half of what the
 demonstrations determine. Rename and in-capacity recall want writes steered onto less-used units
 (the forgotten counts); text does not mind them. Rings snapped to the binary icosahedral group count and permute
@@ -1241,6 +1265,12 @@ every row (`+aff7` mod 5 0.20-0.23; `+aff357` read from the start, mod 7 on one 
 pairs its forward and backward are identical to 1e-15 in float64: 5.7 times faster forward and
 backward at the tests' shape, 21 times forward at length 1,024. A mod 7 run takes 48 s against
 2I's 37 (three workers; as matrix products 2.8 times 2I's time).
+
+Composite moduli on the same bank (`+aff357`, 2 seeds): mod 6 and mod 15 exact at 64, 256 and 1,024
+on both, a count read through two primes' registers, as an argmax over additive one-hot scores
+decodes (the class agreeing with both residues scores twice any other). mod 35 fails on both, not
+fitting even length 64 (0.22, 0.13). Hypothesis: 35 input symbols to two controllers is a harder
+search, not a missing group; the check is each register's state against the count, as above.
 
 One group for every count (a third outside review's): registers in PSL(2, F_29), whose 12,180
 elements have orders 2, 3, 5, 7, 14, 15 and 29 and include S3. Each step's element is U(a) L(b)
@@ -1314,7 +1344,8 @@ stays in the section each item names.
 8. **Exact rings**, done (section 8): quaternion rings snapped to 2I count and permute exactly at
    any length, and affine registers over F_p count mod p (mod 7 exact, where 2I fails); one bank
    over F_3, F_5 and F_7, its reads started nearly unread, holds parity, mod 5, S3 and mod 7 on
-   every seed. Open: composite moduli, and nesting.
+   every seed; the same bank counts mod 6 and mod 15 exactly through two primes. Open: mod 35, and
+   nesting.
 9. **Teachers in place of backprop after training**, not started: the slow compartment keeps
    learning online from a local error (synthetic gradients, the dopamine neurons' role). The
    identity path, measured as a trainer from scratch (section 6), is its candidate error.
@@ -1332,8 +1363,8 @@ Research questions not yet in section 9's queue.
   needs, and a learned choice between them.
 - Counts by any group: affine registers over F_p count mod p exactly, and a bank over several
   primes finds each prime's count once its reads start nearly unread, the reads routing the count
-  to the registers that hold it (section 8). Composite moduli through several primes (mod 6 over
-  F_2 and F_3) or a multiplier of that order (Z_9 inside F_19's) are untested. One group holding every count, PSL(2, F_29) chosen
+  to the registers that hold it (section 8). Composite moduli through several primes: mod 6 and 15
+  exact, mod 35 not learned (section 8); a multiplier of that order (Z_9 inside F_19's) is untested. One group holding every count, PSL(2, F_29) chosen
   by four shears, learns none: its controller gets no gradient toward an element's order (section
   8).
 - Recall at scale: capacity follows N_f (section 8); 100k tokens of distinct facts need N_f in the
@@ -1345,6 +1376,9 @@ Research questions not yet in section 9's queue.
   keys' latent do not make a read an address (section 5). An output chain read as an exact mixture
   (`chain2b`) lifts 32-bit queries from 0.35 to 0.45, nearly all in the tail, and to 0.49 started
   at the query (section 8): what its state holds, and the first bits, are open.
+- Composition at the query: two hops are composed only as the pairs arrive (section 8); a read
+  addressed by what a lower memory retrieved is not learned by any read path tried. A dense or
+  straight-through key, which gives an unselected address a gradient, is the test.
 - Persistent memory forgets only by overwrite and by the counts' 1% a step: whether that holds a
   long stream's knowledge, or a decay gate is needed (Gated DeltaNet's mechanism, judged against
   it).
