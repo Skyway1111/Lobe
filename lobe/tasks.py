@@ -1,6 +1,7 @@
 """The Lobe against its comparators on text, images and game agents (design.md section 5).
 
     python -m lobe.tasks text --data enwik8 lobe-predict+carry transformer
+    python -m lobe.tasks text --data fineweb-sp1024 lobe-...   # parameter golf
     python -m lobe.tasks persist --data enwik8 lobe-predict+carry
     python -m lobe.tasks mnist lobe transformer
     python -m lobe.tasks maze lobe lstm transformer
@@ -17,6 +18,8 @@ import argparse
 import codecs
 import gzip
 import http.server
+import io
+import lzma
 import math
 import time
 import urllib.parse
@@ -267,21 +270,56 @@ def stories(path):
     return torch.frombuffer(bytearray(b"".join(b"\0" + s.strip() for s in raw if s.strip())), dtype=torch.uint8)
 
 
+def fineweb(split, tokens=False):
+    """Parameter golf's FineWeb (`data/fineweb`: its sp1024 shards and vocabulary) as (sequence, the
+    bytes each position stands for as a target). Bytes: decoded to the bytes its bits per byte
+    counts, each document after a 0 byte (its BOS, the space SentencePiece puts after it dropped),
+    cached as `<split>.bytes`; the 0 bytes stand for none. tokens: the sp1024 ids (int16), each
+    standing for its piece's bytes as the challenge counts them."""
+    pieces = [ln.split("\t")[0] for ln in (DATA / "fineweb" / "fineweb_1024_bpe.vocab").open(encoding="utf-8")]
+    tab = [b"", b"\0", b"", b""] + [bytes([i]) for i in range(256)] + [p.replace("▁", " ").encode() for p in pieces[260:]]
+    space = np.array([i >= 260 and p.startswith("▁") for i, p in enumerate(pieces)])
+    ln = np.array([len(b) for b in tab])
+    shards = sorted((DATA / "fineweb").glob(f"fineweb_{split}_*.bin"))
+    if tokens:
+        t = np.concatenate([np.fromfile(f, "<i2", offset=1024) for f in shards])
+        ti = t.astype(np.int64)
+        w = np.where(ti == 1, 0, ln[ti] - (space[ti] & np.r_[False, ti[:-1] < 4]))  # the BOS has no bytes
+        return torch.from_numpy(t), torch.from_numpy(w.astype(np.uint8))
+    out = DATA / "fineweb" / f"{split}.bytes"
+    if not out.exists():
+        off, flat = np.cumsum(ln) - ln, np.frombuffer(b"".join(tab), np.uint8)
+        with out.open("wb") as f:
+            for shard in shards:
+                t = np.fromfile(shard, "<u2", offset=1024).astype(np.int64)
+                drop = space[t] & np.r_[False, t[:-1] < 4]  # a piece's leading space after a control token
+                s, n = off[t] + drop, ln[t] - drop
+                f.write(flat[np.repeat(s - np.cumsum(n) + n, n) + np.arange(n.sum())].tobytes())
+    b = torch.from_numpy(np.fromfile(out, np.uint8))
+    return b, b != 0
+
+
 def corpus(name):
-    """(train, validation, vocabulary): enwik8's raw bytes split at 90M with the next 1M for
-    validation; TinyStories V2, its validation file's first 1M; or Shakespeare's characters split
-    9:1. Training bytes are uint8 on the device."""
+    """(train, validation, vocabulary, the bytes each validation position stands for as a target,
+    None for one each): enwik8's raw bytes split at 90M with the next 1M for validation;
+    TinyStories V2, its validation file's first 1M; FineWeb's 50,000 validation documents whole,
+    as bytes (`fineweb`) or the challenge's sp1024 tokens (`fineweb-sp1024`); or Shakespeare's
+    characters split 9:1. Training sequences are on the device in their stored width."""
+    if name.startswith("fineweb"):
+        sp = name == "fineweb-sp1024"
+        (tr, _), (va, w) = fineweb("train", sp), fineweb("val", sp)
+        return tr.to(DEV), va.to(DEV), 1024 if sp else 256, w.to(DEV)
     if name == "enwik8":
         raw = torch.frombuffer(bytearray((DATA / "enwik8").read_bytes()[:91_000_000]), dtype=torch.uint8)
-        return raw[:90_000_000].to(DEV), raw[90_000_000:].long().to(DEV), 256
+        return raw[:90_000_000].to(DEV), raw[90_000_000:].long().to(DEV), 256, None
     if name == "tinystories":
         tr, va = (stories(DATA / "tinystories" / f"{f}.txt") for f in ("train", "valid"))
-        return tr.to(DEV), va[:1_000_000].long().to(DEV), 256
+        return tr.to(DEV), va[:1_000_000].long().to(DEV), 256, None
     raw = (DATA / "shakespeare.txt").read_bytes()
     vocab = sorted(set(raw))
     ids = torch.tensor([vocab.index(b) for b in raw], dtype=torch.long)
     cut = int(0.9 * len(ids))
-    return ids[:cut].to(DEV), ids[cut:].to(DEV), len(vocab)
+    return ids[:cut].to(DEV), ids[cut:].to(DEV), len(vocab), None
 
 
 def text(
@@ -304,7 +342,10 @@ def text(
     moves to a random place at a chunk's start, its state kept, so a context switch is seen in
     training. window: the validation windows and chunks, apart from the training span T. wd: weight
     decay."""
-    tr, va, V = corpus(data)
+    tr, va, V, w = corpus(data)
+    golf = w is not None  # parameter golf's bits per byte, on its whole validation set
+    v, wv = va[:1_000_001], (w[:1_000_001] if golf else None)  # the curve's, and FineWeb's reset score
+    streams = 32 if golf else 16
     for name in names:
         kind, kw, carry = variant(name)
         rule = kw.pop("opt", "muon")
@@ -349,19 +390,26 @@ def text(
                     print(f"  {name}: {per * 1000:.2f} ms a step, projected {per * steps / 60:.1f} min",
                           flush=True)  # fmt: skip
             if s + 1 in EVAL:
-                curve.append((s + 1, contiguous(net, va, window) if carry else validate(net, va, window)))
+                curve.append((s + 1, contiguous(net, v, window, w=wv) if carry else validate(net, v, window, wv)))
                 net.train()
         del graph
+        torch.cuda.empty_cache()  # the graph's private pool, for the evaluations
         wall = time.time() - t0
         line = (
             f"{data} {name:20s} lr {lr:g} seed {seed} d {d} batch {batch} {params(net):8d} params: "
-            f"reset {validate(net, va, window):.3f}"
-        )
+            f"reset {validate(net, v if golf else va, window, wv):.4f}"
+        )  # FineWeb: reset on its first 1M, the carried score (the one golf counts) on all of it
         if carry or kind == "lobe":
-            line += f", carried {contiguous(net, va, window):.3f}"
+            line += f", carried {contiguous(net, va, window, streams, w):.4f}"
         print(f"{line} bits a byte, {wall / 60:.1f} min; at steps "
               + ", ".join(f"{a} {b:.3f}" for a, b in curve), flush=True)  # fmt: skip
         torch.save(net.state_dict(), checkpoint(data, name, lr, seed, chunks, jump, d, batch, T, wd, layers, steps))
+        if golf:  # the artifact parameter golf counts: the packed weights and the code that reads them
+            blob, dq = pack(net)
+            net.load_state_dict(dq)
+            code = sum(len(f.read_bytes()) for f in Path(__file__).parent.glob("*.py"))
+            print(f"  packed {len(blob):,} bytes + code {code:,} = {len(blob) + code:,}: carried "
+                  f"{contiguous(net, va, window, streams, w):.4f} bits a byte", flush=True)  # fmt: skip
 
 
 def checkpoint(data, name, lr=2e-3, seed=0, chunks=8, jump=0.0, d=128, batch=64, T=256, wd=0.05, layers=4,
@@ -458,35 +506,56 @@ def serve(name, data, port=8000, minutes="?", **tag):
     http.server.HTTPServer(("127.0.0.1", port), Page).serve_forever()
 
 
+def per_byte(tot, n, w):
+    """Bits a byte from nats summed over targets 1..n; w: the bytes each position stands for."""
+    return tot / (n if w is None else w[1 : n + 1].sum().item()) / math.log(2)
+
+
 @torch.no_grad()
-def validate(net, va, T):
+def validate(net, va, T, w=None):
     """Bits a character on validation in independent chunks of T."""
     net.eval()
     n = (len(va) - 1) // T
     xs, ys = va[: n * T].view(n, T), va[1 : n * T + 1].view(n, T)
     with amp():
-        tot = sum(F.cross_entropy(net(xs[j : j + 32])[0].flatten(0, 1).float(), ys[j : j + 32].flatten(),
-                              reduction="sum").item() for j in range(0, n, 32))  # fmt: skip
-    return tot / (n * T) / math.log(2)
+        tot = sum(F.cross_entropy(net(xs[j : j + 32].long())[0].flatten(0, 1).float(), ys[j : j + 32].flatten().long(),
+                                  reduction="sum") for j in range(0, n, 32))  # fmt: skip
+    return per_byte(tot.item(), n * T, w)
 
 
 @torch.no_grad()
-def contiguous(net, va, T, streams=16):
-    """Bits a character on validation read as 16 contiguous streams, every state carried."""
+def contiguous(net, va, T, streams=16, w=None):
+    """Bits a character on validation read as contiguous streams, every state carried; each
+    stream's first input is the last target of the one before, so every byte is scored once."""
     net.eval()
     per = (len(va) - 1) // streams // T
     states, tot = [()] * len(net.layers), 0.0
+    at = torch.arange(streams, device=DEV)[:, None] * per * T + torch.arange(T + 1, device=DEV)
     for j in range(per):
-        idx = (
-            torch.arange(streams, device=DEV)[:, None] * per * T
-            + j * T
-            + torch.arange(T + 1, device=DEV)
-        )
-        x = va[idx]
+        x = va[at + j * T].long()
         with amp():
             o, states = net(x[:, :-1], states)
-        tot += F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten()).item()
-    return tot / per / math.log(2)
+        tot += F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten(), reduction="sum")
+    return per_byte(tot.item(), streams * per * T, w)
+
+
+def pack(net):
+    """Parameter golf's artifact: tensors of 65,536 or more int8 a row (scale its largest
+    magnitude / 127), the rest fp16, lzma'd. Returns (its bytes, the state dict it decodes to)."""
+    sd, q = net.state_dict(), {}
+    for k, t in sd.items():
+        t = t.detach().float().cpu()
+        if t.numel() >= 65536:
+            r = t.reshape(-1, t.shape[-1])
+            s = r.abs().amax(1, keepdim=True).clamp_min(1e-12) / 127
+            q[k] = ((r / s).round().to(torch.int8), s.half())
+        else:
+            q[k] = t.half()
+    buf = io.BytesIO()
+    torch.save(q, buf)
+    dq = {k: (v[0] * v[1].float() if isinstance(v, tuple) else v.float()).view(sd[k].shape).to(sd[k])
+          for k, v in q.items()}  # fmt: skip
+    return lzma.compress(buf.getvalue(), preset=9 | lzma.PRESET_EXTREME), dq
 
 
 @torch.no_grad()
@@ -496,7 +565,7 @@ def persist(
     """Learning after training: a validation passage, `gap` others, the passage again, read with
     every state carried (no gradient), against the same stream reset every chunk. Loads the
     model `text` saved at learning rate `lr`."""
-    _, va, V = corpus(data)
+    _, va, V, _ = corpus(data)
     net = load(names[0], data, V, d=d, layers=layers, lr=lr, jump=jump)
     g = torch.Generator().manual_seed(seed)
     n = (len(va) - 1) // (T + 1)

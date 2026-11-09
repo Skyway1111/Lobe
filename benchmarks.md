@@ -18,6 +18,8 @@ step with the optimizers, median of seven interleaved rounds of 10:
 
 At the Lobe's shape, 16 x 1,024 bytes, d 512 in bf16 (TinyStories, the whole step as `tasks text` reports it), the conv transformer's step is 41.3 ms against the Lobe's 39.3; at its own 64 x 256 it is 35.3. Its attention over 1,024-byte windows costs it 17%.
 
+On FineWeb (parameter golf, design.md section 5) the same step is 39.27 ms on bytes and 41.39 ms on sp1024 tokens (the 1,024-way embedding and head). The challenge's baseline transformer (17.1M, sp1024, its own script with cuDNN and memory-efficient attention, as flash attention is not in this Windows build) takes 1,159 ms a step at its 524,288 tokens and 339 ms at 131,072, against 43.5 ms on 8 H100s.
+
 The sequential block costs 2.8% of the graphed step at d 128 and 2.5% at d 512 (57.16 against 55.78
 ms in one process; across processes the d 512 step varies by 8%, so compare within one). Its residual
 add, LayerNorm and the convolution's term as separate kernels cost 6.9% and 3.8%; one compiled
