@@ -266,6 +266,10 @@ of equal parameters is section 7's question.
   self-motion and keep timers. For a real-time strategy game a frame is a set of entity tokens
   through the same layer, the compartments carry the match, and the cost a token stays constant
   as the match runs, where attention over the match's history could not.
+  The Brood War agent is BroodWarBot's `rl/lobe` (the repository beside this one): per race four
+  modules, each two Lobe layers over a match's ticks with each tick's unit rows pooled into its
+  token, joined by neural pairing's link and trained from scratch by self-play; its results are
+  in that repository's research.md, The Lobe bot.
 
 ## 5. Measurements
 
