@@ -823,6 +823,10 @@ TinyStories candidate at d 512:
 | test-time training at 1.2e-4 (below), the 16,795-step cosine model | | 1.3212 | |
 | sp8192 (21.0M), linear decay | 15,322, 39.2 ms | 1.3160 (6 bits) | 14.53 MB |
 | the same with test-time training | | 1.3091 | |
+| 60 minutes (24 shards, 1.56B tokens, one pass), 5e-3 | 92,409 | 1.2421 (6 bits) | 14.45 MB |
+| packed at 7 bits, the embedding at 5 | | 1.2403 | 15.98 MB |
+| each document from a fresh state (`documents`, below) | | 1.2305 | 15.98 MB |
+| the same with test-time training | | 1.2301 | |
 
 Seeds 0 and 1 (initialization and draws) read 1.3236 and 1.3240: differences of 0.003 are
 measured. On the same tokens the Lobe leads the transformer by 0.016; on bytes it trails by 0.040.
@@ -875,6 +879,37 @@ embedding and biases follow the corpus slowly; an 8M prefix misranks it.
 
 Rounding weights costs the trained sp1024 Lobe (first 4M validation tokens, paired) nothing at 8
 bits, 0.0015 at 6, 0.0065 at 5 and 0.032 at 4: at 6 bits 16 MB holds about 21M parameters. The
+hour model, carried: 1.2394 unpacked, 1.2395 at 8 bits (19.5 MB), 1.2399 at 7 (16.9 MB), 1.2421 at
+6. By group at 6 bits (the rest exact): the input embedding +0.0001 (+0.0004 at 5), the head
++0.0004, the slow code +0.0012, the latch's maps +0.0009, adding up to the whole; so `pack` drops
+the embedding two bits first: 7 bits with it at 5, 1.2403 at 15.98 MB. Each row's clip chosen by
+least squared error recovers 0.0001: the cost is the grid, not outliers.
+
+Direct weight edits (the circuit-graft and weight-space-programming write-ups of November 2026),
+the hour model, every choice made on a dev set never trained on (training shard 24's first 8M
+sp8192 tokens, 9,640 documents) and validation read once a method. 25 scalar edits, each alone at
+four sizes: the head's temperature, each memory's, latch's and slow code's read gain, each
+convolution's curvature (its 4 taps less their least-squares flat value and ramp, the edge-filter
+edit of the Depth Anything write-up), the latch gates', read gates' and write rates' biases. All
+but four cost bits both ways (temperature +0.008 to +0.010 at 10%): training left them at their
+optimum. The four that help are the memories': read gains at 0.82 and 0.90 (-0.0010 stacked) and
+write rates lowered. Carried evaluation reads the memories after millions of tokens of earlier
+documents, training after at most 1,024: the diagnosis on dev, carried 1.23145, the memory emptied
+each 1,024-token chunk 1.23969, the latch emptied 1.25683, each document from a fresh state
+1.22174, better at every position (16-64 tokens 1.2906 against 1.2975, 256-1,024 1.1840 against
+1.1960, 1,024-4,096 1.2126 against 1.2223). State within a document is worth keeping; state from
+earlier documents costs every position of the next. On validation, 1.2305 against 1.2403 (dev
+predicted -0.0097). It is not a weight edit: the memory's delta rule rewrites only the rows it
+addresses, with no erase to wire a document's start into, so it is the evaluation's (`documents`,
+`score --docs`; FineWeb runs now score so). Test-time training then gains 0.0004 against 0.0032
+carried: most of its gain was coping with earlier documents. Read per document, the memory knobs
+cost bits both ways too (read gains +0.0002 to +0.0005 at 10%): their gain had been that
+workaround. A closed-form least-squares graft on the head (from its input z to onehot(y) - p,
+dW = R^T Z (Z^T Z + lambda I)^-1 on dev's first half, its strength on the second): +-0.00001 up to
+4 times, +0.0007 at 64: the head's residual holds nothing linear in z. Evolution over these
+knobs is not run: every one tried sits at its optimum. The edits removed one obstacle worth 0.0098
+and found nothing else, as the weight-space-programming write-up found for a model with no single
+failure to switch off. The
 baseline's step on 8 H100s is 43.5 ms (13,780 steps, 1.2244 packed): the challenge's budget is
 26.6 times this card's 10 minutes. Muon's Newton-Schulz with Polar Express's coefficients (the
 challenge's records': singular values 0.86-1.14 against Jordan's 0.74-1.13, so a 9% larger

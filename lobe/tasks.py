@@ -106,7 +106,7 @@ FLAGS |= {f"fh{n}": {"fast_heads": n} for n in (2, 4, 8, 16, 32)}  # independent
 FLAGS |= {f"fdv{n}": {"fast_dv": n} for n in (8, 16, 24, 32, 48, 64, 96, 128, 256)}  # F's value width
 FLAGS |= {f"pkr{n}": {"pk_rank": n} for n in (2, 4, 8, 16, 32, 64)}  # product keys through a shared projection
 FLAGS |= {f"r{n}": {"rings": n} for n in (0, 4)} | {f"c{n}": {"conv": n} for n in (0, 2, 4, 8)}
-EVAL = (100, 250, 500, 1000, 1500, 2000)
+EVAL = (100, 250, 500, 1000, 1500, 2000, 5000, 10000, 20000, 40000, 80000)
 
 
 def variant(name):
@@ -343,17 +343,18 @@ def vocabulary(V):
                 f.write(np.concatenate([np.r_[1, x] for x in ids]).astype(np.int16).tobytes())
 
 
-def corpus(name):
+def corpus(name, train=True):
     """(train, validation, vocabulary, the bytes each validation position stands for as a target,
     None for one each): enwik8's raw bytes split at 90M with the next 1M for validation;
     TinyStories V2, its validation file's first 1M; FineWeb's 50,000 validation documents whole,
     as bytes (`fineweb`) or SentencePiece tokens (`fineweb-sp1024`, the challenge's; `-sp<V>`, any
     `vocabulary`); or Shakespeare's characters split 9:1. Training sequences are on the device in
-    their stored width."""
+    their stored width; FineWeb's only if train."""
     if name.startswith("fineweb"):
         vocab = int(name.partition("-sp")[2] or 0)
         va = fineweb("val", vocab)
-        return fineweb("train", vocab).to(DEV), va.to(DEV), vocab or 256, weights(va, vocab).to(DEV)
+        tr = fineweb("train", vocab).to(DEV) if train else None
+        return tr, va.to(DEV), vocab or 256, weights(va, vocab).to(DEV)
     if name == "enwik8":
         raw = torch.frombuffer(bytearray((DATA / "enwik8").read_bytes()[:91_000_000]), dtype=torch.uint8)
         return raw[:90_000_000].to(DEV), raw[90_000_000:].long().to(DEV), 256, None
@@ -394,7 +395,6 @@ def text(
     tr, va, V, w = corpus(data)
     golf = w is not None  # parameter golf's bits per byte, on its whole validation set
     v, wv = va[:1_000_001], (w[:1_000_001] if golf else None)  # the curve's, and FineWeb's reset score
-    streams = 32 if golf else 16
     for name in names:
         kind, kw, carry = variant(name)
         rule = kw.pop("opt", "muon")
@@ -442,6 +442,8 @@ def text(
                           flush=True)  # fmt: skip
             if s + 1 in EVAL:
                 curve.append((s + 1, contiguous(net, v, window, w=wv) if carry else validate(net, v, window, wv)))
+                if s + 1 > 2000:  # a long run's progress, as it goes
+                    print(f"  step {s + 1}: {curve[-1][1]:.3f}, {(time.time() - t0) / 60:.1f} min", flush=True)
                 net.train()
             s += 1
         del graph
@@ -456,8 +458,10 @@ def text(
             line += f"packed at {bits} bits {len(blob):,} + code {code:,} = {len(blob) + code:,} bytes"
             line += " (OVER THE CAP), " if len(blob) + code > 16_000_000 else ", "
         line += f"reset {validate(net, v if golf else va, window, wv):.4f}"  # FineWeb: on its first 1M
-        if carry or kind == "lobe":
-            line += f", carried {contiguous(net, va, window, streams, w):.4f}"
+        if golf:  # its score: each document from a fresh state
+            line += f", documents {documents(net, va, w):.4f}"
+        elif carry or kind == "lobe":
+            line += f", carried {contiguous(net, va, window):.4f}"
         print(f"{line} bits a byte, {wall / 60:.1f} min; at steps "
               + ", ".join(f"{a} {b:.3f}" for a, b in curve), flush=True)  # fmt: skip
 
@@ -591,27 +595,67 @@ def contiguous(net, va, T, streams=16, w=None, ttt=0.0):
             loss = F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten(), reduction="sum")
         tot += loss.detach()
         if ttt:  # the chunk is scored: now learn from it
-            (loss / x[:, 1:].numel()).backward()
-            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
-            for opt in opts:
-                opt.step()
-                opt.zero_grad()
-            states = tree_map(lambda t: t.detach() if isinstance(t, torch.Tensor) else t, states)
+            states = learn(net, loss / x[:, 1:].numel(), opts, states)
     if ttt:
         net.load_state_dict(kept)
     return per_byte(tot.item(), streams * per * T, w)
 
 
+def learn(net, loss, opts, states):
+    """A test-time training step on a scored chunk's mean loss; the states carried on, detached."""
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+    for opt in opts:
+        opt.step()
+        opt.zero_grad()
+    return tree_map(lambda t: t.detach() if isinstance(t, torch.Tensor) else t, states)
+
+
+def documents(net, va, w, T=1024, B=32, ttt=0.0):
+    """Bits a byte on validation with each document read from a fresh state: from its BOS (token 1,
+    or the byte 0) through the next document's BOS, its last target, carried across its own chunks
+    of T. Carried across documents instead, the earlier documents' state costs every position of
+    the next (design.md section 5). Documents go B at a time by length, a batch padded to a
+    multiple of 256 (four shapes to compile); ttt as in `contiguous`, a step a scored chunk."""
+    net.eval()
+    edges = (va == (0 if va.dtype == torch.uint8 else 1)).nonzero()[:, 0].tolist() + [len(va) - 1]
+    order = sorted(range(len(edges) - 1), key=lambda i: edges[i + 1] - edges[i])
+    tot = 0.0
+    if ttt:
+        kept, opts = {k: v.clone() for k, v in net.state_dict().items()}, optimizers(net, ttt)
+    for b0 in range(0, len(order), B):
+        docs = [va[edges[i] : edges[i + 1] + 1].long() for i in order[b0 : b0 + B]]
+        P = -(-(max(map(len, docs)) - 1) // 256) * 256  # inputs a document, padded
+        x = torch.zeros(len(docs), P, dtype=torch.long, device=va.device)
+        y = torch.full((len(docs), P), -1, dtype=torch.long, device=va.device)  # padding: no target
+        for r, d in enumerate(docs):
+            x[r, : len(d) - 1], y[r, : len(d) - 1] = d[:-1], d[1:]
+        states = [()] * len(net.layers)
+        for c in range(0, P, T):
+            with torch.set_grad_enabled(bool(ttt)), amp():
+                o, states = net(x[:, c : c + T], states)
+                loss = F.cross_entropy(o.flatten(0, 1).float(), y[:, c : c + T].flatten(), ignore_index=-1,
+                                       reduction="sum")  # fmt: skip
+            tot += loss.detach()
+            if ttt:
+                states = learn(net, loss / (y[:, c : c + T] >= 0).sum(), opts, states)
+    if ttt:
+        net.load_state_dict(kept)
+    return tot.item() / w[edges[0] + 1 :].sum().item() / math.log(2)
+
+
 def pack(net, cap):
-    """Parameter golf's artifact: tensors of 65,536 or more rounded a row to the most bits, 8 down
-    to 4, whose lzma'd whole fits `cap` bytes (the scale the row's largest magnitude), the rest
-    fp16. Returns (its bytes, the bits, the state dict it decodes to)."""
+    """Parameter golf's artifact: tensors of 65,536 or more rounded a row to b bits (the scale the
+    row's largest magnitude), the input embedding to b or else b - 2 (rounding it costs least: at 6
+    bits 0.0001 against the slow code's 0.0012, each row feeding one position), at the most b, 8
+    down to 4, whose lzma'd whole fits `cap` bytes; the rest fp16. Returns (its bytes, the bits as
+    "b" or "b/e", the state dict it decodes to)."""
     sd = {k: t.detach().float().cpu() for k, t in net.state_dict().items()}
-    for bits in range(8, 3, -1):
-        m, q = 2 ** (bits - 1) - 1, {}
+    for b, e in ((b, e) for b in range(8, 3, -1) for e in (b, b - 2)):
+        q = {}
         for k, t in sd.items():
             if t.numel() >= 65536:
-                r = t.reshape(-1, t.shape[-1])
+                r, m = t.reshape(-1, t.shape[-1]), 2 ** ((e if k.startswith("embed") else b) - 1) - 1
                 s = r.abs().amax(1, keepdim=True).clamp_min(1e-12) / m
                 q[k] = ((r / s).round().to(torch.int8), s.half())
             else:
@@ -621,14 +665,16 @@ def pack(net, cap):
         blob = lzma.compress(buf.getvalue(), preset=9 | lzma.PRESET_EXTREME)
         if len(blob) <= cap:
             break
+    bits = f"{b}" if e == b else f"{b}/{e}"
     dq = {k: (v[0] * v[1].float() if isinstance(v, tuple) else v).view(sd[k].shape).to(DEV) for k, v in q.items()}
     return blob, bits, dq
 
 
-def score(name, data, ttt=(0.0,), prefix=None, **tag):
+def score(name, data, ttt=(0.0,), prefix=None, docs=False, **tag):
     """A saved run on parameter golf's data, packed and carried over its validation set (the first
-    `prefix` positions if given), at each test-time training rate in ttt (0: none)."""
-    _, va, V, w = corpus(data)
+    `prefix` positions if given), at each test-time training rate in ttt (0: none); docs: each
+    document from a fresh state (`documents`)."""
+    _, va, V, w = corpus(data, train=False)
     va, w = (va, w) if prefix is None else (va[: prefix + 1], w[: prefix + 1])
     net = load(name, data, V, **tag)
     code = sum(len(f.read_bytes()) for f in Path(__file__).parent.glob("*.py"))
@@ -636,8 +682,9 @@ def score(name, data, ttt=(0.0,), prefix=None, **tag):
     net.load_state_dict(dq)
     for r in ttt:
         t0 = time.time()
-        print(f"{data} {name}: packed at {bits} bits, {len(blob) + code:,} bytes; test-time rate {r:g}: carried "
-              f"{contiguous(net, va, 1024, 32, w, r):.4f} bits a byte ({time.time() - t0:.0f} s)", flush=True)  # fmt: skip
+        b = documents(net, va, w, ttt=r) if docs else contiguous(net, va, 1024, 32, w, r)
+        print(f"{data} {name}: packed at {bits} bits, {len(blob) + code:,} bytes; test-time rate {r:g}: "
+              f"{'documents' if docs else 'carried'} {b:.4f} bits a byte ({time.time() - t0:.0f} s)", flush=True)  # fmt: skip
 
 
 @torch.no_grad()
@@ -900,6 +947,7 @@ if __name__ == "__main__":
     p.add_argument("--decay", default="cosine", choices=("cosine", "linear"), help="text: the rate after warmup")
     p.add_argument("--ttt", type=float, nargs="*", default=[0.0], help="score: test-time training rates")
     p.add_argument("--prefix", type=int, help="score: the first this many validation positions")
+    p.add_argument("--docs", action="store_true", help="score: each document from a fresh state")
     p.add_argument("--prompt", default="Once upon a time", help="write: the story's start")
     p.add_argument("--n", type=int, default=1, help="write: stories at once")
     p.add_argument("--temp", type=float, default=0.8, help="write: sampling temperature")
@@ -931,7 +979,7 @@ if __name__ == "__main__":
     elif a.task == "persist":
         persist(a.names, a.data, lr=a.lr, jump=a.jump, d=a.d, layers=a.layers)
     elif a.task == "score":
-        score(a.names[0], a.data, a.ttt, a.prefix, lr=a.lr, seed=a.seed, chunks=a.chunks, jump=a.jump, d=a.d,
+        score(a.names[0], a.data, a.ttt, a.prefix, a.docs, lr=a.lr, seed=a.seed, chunks=a.chunks, jump=a.jump, d=a.d,
               batch=a.batch, T=a.T, wd=a.wd, layers=a.layers, steps=a.steps)  # fmt: skip
     elif a.task in ("write", "serve"):
         tag = dict(lr=a.lr, seed=a.seed, chunks=a.chunks, jump=a.jump, d=a.d, batch=a.batch, T=a.T, wd=a.wd,
