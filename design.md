@@ -819,19 +819,34 @@ TinyStories candidate at d 512:
 | Lobe on sp4096 (16.8M), 3e-3 | 12,538, 47.9 ms | 1.3491 | 15.85 MB |
 | the same at 6e-3 | 12,580 | 1.3415 | 15.82 MB |
 | its step at 35.7 ms (below) | 16,795 | 1.3267 | 15.82 MB |
-| the rate decayed linearly to 0, not by a cosine to 2% | 16,884 | 1.3236 | 15.82 MB |
-| test-time training at 1.2e-4 (below), the 16,795-step model | | 1.3212 | |
+| the rate decayed linearly to 0, not by a cosine to 2% (seed 1: 1.3240) | 16,884 | 1.3236 | 15.82 MB |
+| test-time training at 1.2e-4 (below), the 16,795-step cosine model | | 1.3212 | |
+| sp8192 (21.0M), linear decay | 15,322, 39.2 ms | 1.3160 (6 bits) | 14.53 MB |
+| the same with test-time training | | 1.3091 | |
 
-On the same tokens the Lobe leads the transformer by 0.016; on bytes it trails by 0.040. The
-vocabulary sets the bytes a step reads, and per byte read the inputs learn alike: sp4096 at step
-1,500 (81.6M bytes read) 1.592 and sp1024 at 2,000 (79.8M) 1.593; bytes at 2,000 (32.8M) 1.660
-and sp1024 at 1,000 (39.9M) 1.673 (each curve on its own first 1M tokens, so the prefixes differ).
+Seeds 0 and 1 (initialization and draws) read 1.3236 and 1.3240: differences of 0.003 are
+measured. On the same tokens the Lobe leads the transformer by 0.016; on bytes it trails by 0.040.
+Up to sp4096 the vocabulary sets the bytes a step reads, and per byte read the inputs learn
+alike: sp4096 at step 1,500 (81.6M bytes read) 1.592 and sp1024 at 2,000 (79.8M) 1.593; bytes at
+2,000 (32.8M) 1.660 and sp1024 at 1,000 (39.9M) 1.673 (each curve on its own first 1M tokens, so
+the prefixes differ). sp8192 (3.735 bytes a token, lossless as sp4096) reads 2.4% more bytes a
+second (12% more a step, a 9.6% longer step for its head) and gains 0.008, more than its read
+rate: at equal bytes read it leads (1.576 at 91.8M against sp4096's 1.582 interpolated).
+Hypothesis: a window's 1,024 tokens span 3.8 KB, not 3.4, or the embedding's 4.2M parameters
+hold what the slow code would; the check is sp8192 at 920-token windows (sp4096's bytes a
+window). Its 21.0M parameters fit 16 MB at 6 bits (about 0.0015, measured on sp1024).
 Training windows of 2,048 tokens (8 a step) read 1.3642 carried against 1.3641: the memory gains
 nothing from longer training windows; hypothesis: its reach is bounded by its capacity, not the
 span it trains on (the check: loss by distance in a long carried stream for both). Six layers at
 equal parameters (the slow code 1,280 wide, memories in the top two) read 1.3334 (packed at 7
 bits): equal per step (1.569 at step 2,000 against 1.565-1.577), each step 15% longer for two more
 latches. Doubling the batch doubles the step (83.4 ms at 32 x 1,024): 16 x 1,024 fills the card.
+Training carried over 4 consecutive chunks a stream reads 1.3302 carried and 1.3589 reset
+(+0.007, +0.013), behind from step 500; hypothesis: consecutive chunks of the same 16 streams
+correlate the steps' gradients, the check is 4 chunks at 4 times the streams. 2,048 addresses a
+memory head (`f2048+pk32x64`) read 1.3294 (+0.006) at the same step, equal through step 2,000.
+What the parts hold (the sp4096 model, first 8M validation tokens): every memory read zeroed
+costs 0.122 carried and 0.101 reset, every latch read 0.700.
 
 Rates. sp1024 at 2e-3, 3e-3 and 4.5e-3: 1.3689, 1.3641, 1.3609. sp4096 at 3e-3, 4.5e-3, 6e-3, 9e-3
 and 1.2e-2: 1.3491, 1.3448, 1.3415, 1.5048 and 1.4018; higher rates trail mid-run (1.565 against
@@ -852,15 +867,21 @@ Test-time training (`contiguous`'s ttt, `tasks score`): each chunk of the carrie
 scored, trains the weights a step on the training optimizers at a constant rate, legal since its
 tokens are already graded; 107 s over the set. On the first 8M validation tokens it gains 0.0029-0.0037
 anywhere from 3e-5 to 3e-4 (1.3348, 1.3343, 1.3341, 1.3340, 1.3348 at 3e-5, 6e-5, 1e-4, 1.5e-4,
-3e-4; 1e-3 costs 0.007), over the set 0.0055. Hypothesis: a step size five times smaller gaining
-alike means the gain is a few fast parameters (the AdamW-trained biases and gains following
-validation's statistics); the check is training each optimizer's group alone.
+3e-4; 1e-3 costs 0.007), over the set 0.0055 (sp4096) and 0.0069 (sp8192). It is not a few fast
+parameters: on sp8192's first 8M, the AdamW group alone gains 0.0032 and Muon's matrices alone
+0.0051 (best at 1.2e-4 of 6e-5 to 4.8e-4), both 0.0042; over the whole set both gain 0.0069 and
+the matrices alone 0.0058. The AdamW group's share grows with the validation read, as the
+embedding and biases follow the corpus slowly; an 8M prefix misranks it.
 
 Rounding weights costs the trained sp1024 Lobe (first 4M validation tokens, paired) nothing at 8
 bits, 0.0015 at 6, 0.0065 at 5 and 0.032 at 4: at 6 bits 16 MB holds about 21M parameters. The
 baseline's step on 8 H100s is 43.5 ms (13,780 steps, 1.2244 packed): the challenge's budget is
-26.6 times this card's 10 minutes. Untried: FP8 products, a larger vocabulary, carried training
-chunks, stabilizing past 6e-3, quantization-aware training, a larger model in longer runs.
+26.6 times this card's 10 minutes. Muon's Newton-Schulz with Polar Express's coefficients (the
+challenge's records': singular values 0.86-1.14 against Jordan's 0.74-1.13, so a 9% larger
+update) reads 1.3172 against 1.3160 on sp8192. This card's bf16 products run at 90-106 TFLOPS at
+the model's shapes, fp8 (e4m3, `torch._scaled_mm`) at 195-219 (the slow code's 2,264 must become a
+multiple of 16). Untried: fp8 products, a vocabulary past 8,192, stabilizing past 6e-3,
+quantization-aware training, a larger model in longer runs.
 
 **Trials.** Section 1's table holds the current layer's. On the earlier two-code layer at 2e-3
 (1.901 carried), choices the current layer keeps: no phase rings 1.829 (rings 4 of 16: 1.846);
