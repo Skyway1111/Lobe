@@ -16,6 +16,8 @@ step with the optimizers, median of seven interleaved rounds of 10:
 | Lobe, 6 layers (memories in the top two, equal parameters) | 16.53 | 9.09 |
 | conv transformer | 10.34 | 9.07 |
 
+At the Lobe's shape, 16 x 1,024 bytes, d 512 in bf16 (TinyStories, the whole step as `tasks text` reports it), the conv transformer's step is 41.3 ms against the Lobe's 39.3; at its own 64 x 256 it is 35.3. Its attention over 1,024-byte windows costs it 17%.
+
 The sequential block costs 2.8% of the graphed step at d 128 and 2.5% at d 512 (57.16 against 55.78
 ms in one process; across processes the d 512 step varies by 8%, so compare within one). Its residual
 add, LayerNorm and the convolution's term as separate kernels cost 6.9% and 3.8%; one compiled
@@ -64,6 +66,7 @@ two memory layers). The compiled forward matches eager to 4e-5 with or without c
 | sparse delta rule, forward and backward, 1,024 steps, N 1,024, 16 values, k 8 (`sparse_delta`), GPU time | 16 / 64 / 256 sequences 0.28 / 0.40 / 2.08 ms | with atomic adds in any order 0.23 / 0.34 / 1.83; the post kernel at 1 / 2 / 4 warps 0.11 / 0.16 / 0.25 ms at 64 |
 | decoding one byte a call, carried, the candidate: fp32 / int8 F, the step replayed as one CUDA graph (`tasks.Actor`) | 0.266 / 0.274 ms at batch 16; 0.205 / 0.219 at 1 | eager 4.21 / 4.18 and 3.89 / 3.82 (this harness, a synchronize a call), 15-19 times longer; logits identical over 300 bytes; the graph reserves 18-44 MiB more; state 520.8 / 152.8 KiB a stream |
 | the same, eager, 256 bytes a call | 3.86 / 3.78 ms at batch 16 | |
+| a story decoded from a prompt (`tell`), the TinyStories candidate (12.9M, d 512): the step one graph, nucleus sampling and a sync a byte | 0.53 ms a byte (1,400 bytes/s streamed by `serve`); the prompt a byte a call, 10-15 ms | the prompt as one eager call recompiled `mixed` at each new length, 3-4 s; on the CPU (`--cpu`, eager, no compiler) 3.96 ms a byte at 4 threads, 4.28 at 8 |
 | top k 28 of 448 over 64 x 256 rows (`top`, any N) | 0.122 ms; 16-bit 0.076 ms | `torch.topk` 0.456 ms |
 | linear scan `lscan`, 64 x 256 x 128, forward and backward | 0.49 ms | |
 | optimizer step, the text Lobe: Muon on 24 hidden matrices (3 shape batches), its step one CUDA graph | 0.61 ms (1.96 uncaptured) | fused AdamW on the other 43: 0.125 ms; AdamW on all, foreach 0.55, fused 0.16 |

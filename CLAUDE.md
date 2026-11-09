@@ -38,6 +38,7 @@ python -m lobe.tasks text --data enwik8 lobe-predict+carry transformer
 python -m lobe.tasks persist --data enwik8 lobe-predict+carry
 python -m lobe.tasks mnist lobe transformer
 python -m lobe.tasks maze lobe lstm transformer
+python -m lobe.tasks serve --data tinystories <learner> <its run's arguments>   # the story page; write: the terminal
 python -m lobe.structure [test ...] [--learners ...] [--seeds 3]
 ```
 
@@ -45,9 +46,9 @@ Run from the repository root. Text and agent runs print their projected minutes 
 
 ## Data
 
-`data/` is untracked. Text: `enwik8` (Hutter Prize, unzipped) and `shakespeare.txt`. Images:
+`data/` is untracked. Text: `enwik8` (Hutter Prize, unzipped), `shakespeare.txt` and TinyStories V2 (`tinystories/train.txt`, `valid.txt`, from huggingface.co/datasets/roneneldan/TinyStories). Images:
 MNIST's four `*-idx*-ubyte.gz` files. Text runs save `<data>-<learner>.pt` checkpoints there,
-which `persist` loads; `data/research-nov7/` holds design.md's raw runs.
+which `persist`, `write` and `serve` load; `data/research-nov7/` holds design.md's raw runs.
 
 
 ## Environment

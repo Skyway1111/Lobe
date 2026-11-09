@@ -777,6 +777,26 @@ leaves 0.918 of them; on a passage repeated 1,024 bytes on, layer 3 keeps 0.920 
 addresses (layer 2 0.983), and keyed as if layer 2 had read as on pass 1 (0.979 kept) the repeat
 reads 1.1533 bits against 1.1676: a pass-invariant key is worth at most 0.014 on exact repeats.
 
+**Text: TinyStories.** TinyStories V2 (2.19G bytes of children's stories, each after a 0 byte;
+validation its 22.1M-byte file), 12.9M parameters at d 512, 16 x 1,024 bytes a step in bf16, one
+seed, at equal time: the Lobe 12,000 steps (8.1 min with validations, 39.3 ms a step), the conv
+transformer 11,400 (7.9 min, 41.3 ms). Each at its best of three rates (the Lobe at 1.5e-3, 3e-3
+and 6e-3 0.701, 0.696 and 0.723 in 256-byte windows; the transformer at 3e-3, 6e-3 and 1.2e-2 0.725,
+0.720 and 0.727), the whole file in 1,024-byte windows: the Lobe 0.588 (0.554 carried), the
+transformer 0.609. Without memories (the latch alone in every layer, the slow code 2,304 wide for
+equal parameters, 35.7 ms a step) the Lobe reads 0.612 (0.577 carried): the lead is the memories'.
+Their worth grows with context, as recall's does: trained without them costs 0.003 in a window's
+first 16 bytes, 0.001 at 16-64, 0.013 at 64-256, 0.025 at 256-512 and 0.031 at 512-1,024 (their
+reads zeroed in the trained model: 0.002, 0.019, 0.093, 0.139, 0.151; 8M bytes). The lead over
+the transformer is flat (0.022 in a window's first 16 bytes, 0.024 at 64-256, 0.021 at 512-1,024)
+because two slopes cancel: the Lobe without memories predicts 0.02 better from a few bytes, and
+past 512 bytes attention's recall puts it 0.010 behind, which the memories more than return. At
+6e-3 the Lobe's validation rose from 0.912 at step 500 to 1.069 at 1,000 before recovering; at
+3e-3, on the same draws, it fell throughout: a rate held near its peak for 1,000 steps (100 of
+warmup, then a cosine over 12,000) destabilizes it, where 2,500-step runs leave the peak sooner.
+Decoded a byte a call (`tasks write`, `serve`), its stories stay grammatical and on their subject
+for a few hundred bytes and loop on their nouns ("he used the key to fill the key").
+
 **Trials.** Section 1's table holds the current layer's. On the earlier two-code layer at 2e-3
 (1.901 carried), choices the current layer keeps: no phase rings 1.829 (rings 4 of 16: 1.846);
 the convolution essential (width 2: 2.037, none: 2.205, 8 with no rings: 1.823); 8 active fast

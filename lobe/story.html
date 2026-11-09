@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lobe tells a story</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Literata:opsz,wght@7..72,400;7..72,500&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --night: #1f2547; --night-2: #2b3260; --paper: #eef0f6; --ink: #1c2140;
+    --lamp: #f2c14e; --marker: #f6dd8e; --haze: #a9aed0;
+    --book: "Literata", Georgia, serif; --ui: "Atkinson Hyperlegible", system-ui, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--night); color: var(--paper); font: 1rem/1.5 var(--ui); }
+  .wrap { max-width: 46rem; margin: 0 auto; padding: 3.5rem 1.25rem 4rem; }
+  h1 { font: 500 clamp(2rem, 6vw, 3.25rem)/1.1 var(--book); margin: 0 0 0.75rem; letter-spacing: -0.01em; }
+  .lede { color: var(--haze); max-width: 36rem; margin: 0 0 2.25rem; }
+  .page { background: var(--paper); color: var(--ink); border-radius: 3px; padding: clamp(1.5rem, 6vw, 3.5rem); min-height: 22rem; }
+  .story { font: 400 1.3rem/1.75 var(--book); white-space: pre-wrap; margin: 0; overflow-wrap: break-word; }
+  #you { background: linear-gradient(transparent 12%, var(--marker) 12%, var(--marker) 88%, transparent 88%); outline: none; padding: 0 0.1em; border-radius: 2px; }
+  #you:focus-visible { box-shadow: 0 0 0 3px var(--night-2); }
+  #you:empty::before { content: "Start a story here"; color: #7a7f9c; }
+  .gap { display: block; height: 0.6em; }
+  .caret { display: inline-block; width: 0.5em; height: 1.1em; vertical-align: -0.15em; margin-left: 1px; background: var(--lamp); visibility: hidden; }
+  .writing .caret { visibility: visible; animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .desk { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem 2rem; margin-top: 1.5rem; }
+  button { font: 700 1.05rem var(--ui); color: var(--ink); background: var(--lamp); border: 0; border-radius: 999px; padding: 0.7rem 1.6rem; cursor: pointer; }
+  button:hover { background: #f6cf6e; }
+  button:focus-visible, input:focus-visible { outline: 3px solid var(--paper); outline-offset: 3px; }
+  label { display: flex; align-items: center; gap: 0.75rem; color: var(--haze); }
+  input[type=range] { accent-color: var(--lamp); width: 9rem; }
+  #status { color: var(--haze); margin: 0; min-height: 1.5em; flex-basis: 100%; }
+  .about { color: var(--haze); margin-top: 3rem; max-width: 36rem; font-size: 0.95rem; }
+  .about p { margin: 0 0 0.75rem; }
+  @media (prefers-reduced-motion: reduce) { .writing .caret { animation: none; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Lobe tells a story</h1>
+  <p class="lede">Write the first words of a story, then press Enter. A small model built from a fruit fly's brain circuits writes the rest, one letter at a time.</p>
+  <main class="page" id="page">
+    <p class="story"><span id="you" contenteditable="plaintext-only" spellcheck="false" role="textbox" aria-label="The story's opening">Once upon a time, a little fox found a key</span><span id="lobe" aria-live="polite"></span><span class="caret" aria-hidden="true"></span></p>
+  </main>
+  <div class="desk">
+    <button id="go">Write</button>
+    <label>Randomness <input id="temp" type="range" min="0.3" max="1.3" step="0.05" value="0.8"></label>
+    <p id="status"></p>
+  </div>
+  <div class="about">
+    <p>The model has {params} million parameters and learned English from raw bytes, with no tokenizer and no word list, in {minutes} minutes of training on one graphics card. It read children's stories from the TinyStories collection.</p>
+    <p>It keeps what it has read in a memory of fixed size, so a long story costs as much per letter as a short one.</p>
+  </div>
+</div>
+<script>
+const you = document.getElementById("you"), lobe = document.getElementById("lobe"),
+      go = document.getElementById("go"), temp = document.getElementById("temp"),
+      status = document.getElementById("status"), page = document.getElementById("page");
+let ctl = null, n = 0;
+function put(text) {  // a paragraph break as a gap, as a book sets it
+  n += text.length;
+  text.split("\n").forEach((s, i) => {
+    if (i) lobe.append(Object.assign(document.createElement("span"), {className: "gap"}));
+    if (s) lobe.append(s);
+  });
+}
+async function write() {
+  if (ctl) { ctl.abort(); return; }
+  lobe.textContent = ""; status.textContent = "";
+  ctl = new AbortController(); page.classList.add("writing"); go.textContent = "Stop";
+  const t0 = performance.now(); n = 0;
+  try {
+    const r = await fetch("/story?" + new URLSearchParams({p: you.textContent, t: temp.value}), {signal: ctl.signal});
+    const rd = r.body.getReader(), dec = new TextDecoder();
+    for (;;) {
+      const {done, value} = await rd.read();
+      if (done) break;
+      put(dec.decode(value, {stream: true}));
+    }
+    status.textContent = `${n.toLocaleString()} characters in ${((performance.now() - t0) / 1000).toFixed(2)} seconds`;
+  } catch (e) {
+    status.textContent = e.name === "AbortError" ? "Stopped." : "The model isn't running. Start it again, then press Write.";
+  }
+  ctl = null; page.classList.remove("writing"); go.textContent = "Write again";
+}
+go.onclick = write;
+you.addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); write(); } });
+you.addEventListener("input", () => { if (!ctl) { lobe.textContent = ""; go.textContent = "Write"; } });
+write();  // the first story writes itself as the page opens
+</script>
+</body>
+</html>

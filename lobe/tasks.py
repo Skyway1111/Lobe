@@ -14,9 +14,12 @@ trains on consecutive chunks with every state kept, `xl256` is Transformer-XL wi
 from __future__ import annotations
 
 import argparse
+import codecs
 import gzip
+import http.server
 import math
 import time
+import urllib.parse
 from pathlib import Path
 
 import numpy as np
@@ -39,7 +42,8 @@ def amp():
 torch.backends.cuda.matmul.allow_tf32 = True
 torch._inductor.config.deterministic = True  # one config a compiled reduction, not the fastest timed: runs repeat
 torch._dynamo.config.recompile_limit = 64  # a static Newton-Schulz graph a shape, for every model a run trains
-torch.cuda.set_per_process_memory_fraction(0.85)  # past the card, Windows spills into system RAM rather than failing
+if torch.cuda.is_available():
+    torch.cuda.set_per_process_memory_fraction(0.85)  # past the card, Windows spills into system RAM rather than failing
 FLAGS = {
     "nofast": {"modes": ()},
     "predict": {"modes": ("predict",)},
@@ -257,13 +261,22 @@ def step(net, x, states):
     return new
 
 
+def stories(path):
+    """TinyStories' bytes, each story after a 0 byte (the file's separators dropped)."""
+    raw = path.read_bytes().split(b"<|endoftext|>")
+    return torch.frombuffer(bytearray(b"".join(b"\0" + s.strip() for s in raw if s.strip())), dtype=torch.uint8)
+
+
 def corpus(name):
     """(train, validation, vocabulary): enwik8's raw bytes split at 90M with the next 1M for
-    validation, or Shakespeare's characters split 9:1."""
+    validation; TinyStories V2, its validation file's first 1M; or Shakespeare's characters split
+    9:1. Training bytes are uint8 on the device."""
     if name == "enwik8":
-        raw = np.frombuffer((DATA / "enwik8").read_bytes(), np.uint8)
-        ids = torch.tensor(raw[:91_000_000].astype(np.int64))
-        return ids[:90_000_000].to(DEV), ids[90_000_000:].to(DEV), 256
+        raw = torch.frombuffer(bytearray((DATA / "enwik8").read_bytes()[:91_000_000]), dtype=torch.uint8)
+        return raw[:90_000_000].to(DEV), raw[90_000_000:].long().to(DEV), 256
+    if name == "tinystories":
+        tr, va = (stories(DATA / "tinystories" / f"{f}.txt") for f in ("train", "valid"))
+        return tr.to(DEV), va[:1_000_000].long().to(DEV), 256
     raw = (DATA / "shakespeare.txt").read_bytes()
     vocab = sorted(set(raw))
     ids = torch.tensor([vocab.index(b) for b in raw], dtype=torch.long)
@@ -314,7 +327,7 @@ def text(
                 hop = torch.rand(batch, device=DEV, generator=g) < jump
                 new = torch.randint(0, len(tr) - chunks * T - 1, (batch,), device=DEV, generator=g)
                 i = torch.where(hop, new, i)
-            x = tr[(i + chunk * T)[:, None] + torch.arange(T + 1, device=DEV)]
+            x = tr[(i + chunk * T)[:, None] + torch.arange(T + 1, device=DEV)].long()
             chunk = (chunk + 1) % chunks if held else 0
             graph = graph or (GraphedCarry if held else Graphed)(net, x)
             if held and start:
@@ -348,13 +361,101 @@ def text(
             line += f", carried {contiguous(net, va, window):.3f}"
         print(f"{line} bits a byte, {wall / 60:.1f} min; at steps "
               + ", ".join(f"{a} {b:.3f}" for a, b in curve), flush=True)  # fmt: skip
-        tag = (("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if seed == 0 else f"-seed{seed}")
-               + ("" if chunks == 8 else f"-ch{chunks}") + ("" if not jump else f"-jump{jump:g}")
-               + ("" if d == 128 else f"-d{d}") + ("" if batch == 64 else f"-b{batch}")
-               + ("" if T == 256 else f"-T{T}") + ("" if wd == 0.05 else f"-wd{wd:g}")
-               + ("" if layers == 4 else f"-L{layers}") + ("" if steps == 2500 else f"-s{steps}")
-               + ("-amp" if AMP else ""))  # fmt: skip
-        torch.save(net.state_dict(), DATA / f"{data}-{name}{tag}.pt")
+        torch.save(net.state_dict(), checkpoint(data, name, lr, seed, chunks, jump, d, batch, T, wd, layers, steps))
+
+
+def checkpoint(data, name, lr=2e-3, seed=0, chunks=8, jump=0.0, d=128, batch=64, T=256, wd=0.05, layers=4,
+               steps=2500):  # fmt: skip
+    """The file `text` saves a learner to, named by the arguments off their defaults."""
+    tag = (("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if seed == 0 else f"-seed{seed}")
+           + ("" if chunks == 8 else f"-ch{chunks}") + ("" if not jump else f"-jump{jump:g}")
+           + ("" if d == 128 else f"-d{d}") + ("" if batch == 64 else f"-b{batch}")
+           + ("" if T == 256 else f"-T{T}") + ("" if wd == 0.05 else f"-wd{wd:g}")
+           + ("" if layers == 4 else f"-L{layers}") + ("" if steps == 2500 else f"-s{steps}")
+           + ("-amp" if AMP else ""))  # fmt: skip
+    return DATA / f"{data}-{name}{tag}.pt"
+
+
+def load(name, data, V, d=128, layers=4, **tag):
+    """A learner as `text` saved it, in eval mode."""
+    kind, kw, _ = variant(name)
+    kw.pop("opt", None)
+    kw.pop("lookahead", None)
+    net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
+    net.load_state_dict(torch.load(checkpoint(data, name, d=d, layers=layers, **tag), map_location=DEV))
+    return net.eval()
+
+
+@torch.no_grad()
+def tell(actor, prompt, n=1, length=4000, temp=0.8, top=0.95):
+    """Each step's bytes (n,) for n stories from `prompt`, decoded a byte a call on `actor`'s carried
+    state, sampled at temperature `temp` from the smallest set of bytes holding `top` of the
+    probability, until every story has written its 0 byte."""
+    actor.reset()
+    for c in b"\0" + prompt.encode():  # the prompt a byte a call too: one shape, never recompiled
+        o = actor(torch.full((n, 1), c, device=DEV))
+    done = torch.zeros(n, dtype=torch.bool, device=DEV)
+    for _ in range(length):
+        p, i = torch.softmax(o[:, -1].float() / temp, -1).sort(-1, descending=True)
+        p[p.cumsum(-1) - p > top] = 0
+        b = i.gather(-1, torch.multinomial(p, 1))
+        yield b[:, 0]
+        done |= b[:, 0] == 0
+        if done.all():
+            return
+        o = actor(b)
+
+
+def write(name, data, prompt, n=1, temp=0.8, top=0.95, **tag):
+    """n stories from `prompt` (`tell`); the first prints as it is written."""
+    actor = Actor(load(name, data, 256, **tag), torch.zeros(n, 1, dtype=torch.long, device=DEV))
+    utf8, out, live = codecs.getincrementaldecoder("utf-8")("replace"), [], True
+    print(prompt, end="", flush=True)
+    t0 = time.time()
+    for b in tell(actor, prompt, n, temp=temp, top=top):
+        out.append(b)
+        live &= (c := b[0].item()) != 0
+        if live:
+            print(utf8.decode(bytes([c])), end="", flush=True)
+    wall, out = time.time() - t0, torch.stack(out, 1).tolist()
+    print(f"\n\n[{len(out[0])} bytes a stream x {n} in {wall:.2f} s: {n * len(out[0]) / wall:.0f} bytes/s]")
+    for s in out[1:]:
+        print("\n---\n" + prompt + bytes(s[: s.index(0) if 0 in s else len(s)]).decode("utf-8", "replace"))
+
+
+def serve(name, data, port=8000, minutes="?", **tag):
+    """story.html at localhost:port: a story's opening written on the page, the learner's
+    continuation (`tell`) streamed as it is decoded, one story at a time."""
+    net = load(name, data, 256, **tag)
+    actor = Actor(net, torch.zeros(1, 1, dtype=torch.long, device=DEV))
+    page = (Path(__file__).parent / "story.html").read_text("utf-8")
+    page = page.replace("{params}", f"{params(net) / 1e6:.1f}").replace("{minutes}", minutes).encode()
+
+    class Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            url = urllib.parse.urlparse(self.path)
+            q = urllib.parse.parse_qs(url.query)
+            if url.path not in ("/", "/story"):
+                return self.send_error(404)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8" if url.path == "/" else "text/plain; charset=utf-8")
+            self.end_headers()
+            if url.path == "/":
+                return self.wfile.write(page)
+            temp = min(max(float(q.get("t", ["0.8"])[0]), 0.05), 2.0)
+            try:  # bytes as they are decoded; a closed page stops the story
+                for b in tell(actor, q.get("p", [""])[0][:2000], temp=temp):
+                    if (c := b[0].item()) == 0:
+                        break
+                    self.wfile.write(bytes([c]))
+            except ConnectionError:
+                pass
+
+        def log_message(self, *_):
+            pass
+
+    print(f"http://localhost:{port}", flush=True)
+    http.server.HTTPServer(("127.0.0.1", port), Page).serve_forever()
 
 
 @torch.no_grad()
@@ -396,13 +497,7 @@ def persist(
     every state carried (no gradient), against the same stream reset every chunk. Loads the
     model `text` saved at learning rate `lr`."""
     _, va, V = corpus(data)
-    kind, kw, _ = variant(names[0])
-    kw.pop("opt", None)
-    kw.pop("lookahead", None)
-    net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
-    tag = ("" if lr == 2e-3 else f"-lr{lr:g}") + ("" if not jump else f"-jump{jump:g}")
-    net.load_state_dict(torch.load(DATA / f"{data}-{names[0]}{tag}.pt"))
-    net.eval()
+    net = load(names[0], data, V, d=d, layers=layers, lr=lr, jump=jump)
     g = torch.Generator().manual_seed(seed)
     n = (len(va) - 1) // (T + 1)
     starts = torch.randperm(n, generator=g)[: pairs * (gap + 1)].view(pairs, gap + 1) * (T + 1)
@@ -635,12 +730,13 @@ def agent(names, env="maze", envs=256, d=64, layers=2, seed=0):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("task", choices=("text", "persist", "mnist", "maze", "cartpole"))
+    p.add_argument("task", choices=("text", "persist", "write", "serve", "mnist", "maze", "cartpole"))
     p.add_argument("names", nargs="*", default=["lobe", "transformer"])
     p.add_argument("--data", default="shakespeare")
     p.add_argument("--T", type=int, default=256)
     p.add_argument("--batch", type=int, default=64)
     p.add_argument("--amp", action="store_true", help="bf16 autocast")
+    p.add_argument("--cpu", action="store_true", help="write, serve: on the CPU, eager")
     p.add_argument("--lr", type=float, default=2e-3)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--chunks", type=int, default=8, help="consecutive chunks a carried stream")
@@ -650,8 +746,16 @@ if __name__ == "__main__":
     p.add_argument("--wd", type=float, default=0.05, help="weight decay")
     p.add_argument("--layers", type=int, default=4)
     p.add_argument("--steps", type=int, default=2500)
+    p.add_argument("--prompt", default="Once upon a time", help="write: the story's start")
+    p.add_argument("--n", type=int, default=1, help="write: stories at once")
+    p.add_argument("--temp", type=float, default=0.8, help="write: sampling temperature")
+    p.add_argument("--top", type=float, default=0.95, help="write: nucleus mass")
+    p.add_argument("--port", type=int, default=8000, help="serve: the page's port")
+    p.add_argument("--minutes", default="?", help="serve: the training time the page states")
     a = p.parse_args()
     AMP = a.amp
+    if a.cpu:  # compiling for the CPU needs a C++ compiler; eager decodes at 4 ms a byte
+        DEV, torch._dynamo.config.disable = "cpu", True
     if a.task == "text":
         text(
             a.names,
@@ -669,7 +773,14 @@ if __name__ == "__main__":
             steps=a.steps,
         )
     elif a.task == "persist":
-        persist(a.names, a.data, lr=a.lr, jump=a.jump)
+        persist(a.names, a.data, lr=a.lr, jump=a.jump, d=a.d, layers=a.layers)
+    elif a.task in ("write", "serve"):
+        tag = dict(lr=a.lr, seed=a.seed, chunks=a.chunks, jump=a.jump, d=a.d, batch=a.batch, T=a.T, wd=a.wd,
+                   layers=a.layers, steps=a.steps)  # fmt: skip
+        if a.task == "write":
+            write(a.names[0], a.data, a.prompt, a.n, temp=a.temp, top=a.top, **tag)
+        else:
+            serve(a.names[0], a.data, a.port, a.minutes, **tag)
     elif a.task == "mnist":
         mnist(a.names, seed=a.seed)
     else:
