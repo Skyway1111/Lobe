@@ -93,6 +93,52 @@ class Relu2(torch.autograd.Function):
         return da
 
 
+@triton.jit
+def _ce(Z, T, L, DZ, V, stride, scale, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    z_row, d_row = Z + row * stride, DZ + row * stride
+    m, s = -float("inf"), 0.0
+    for j in range(0, V, BLOCK):  # the log-sum-exp with a running maximum
+        off = j + tl.arange(0, BLOCK)
+        z = tl.load(z_row + off, mask=off < V, other=-float("inf")).to(tl.float32)
+        mn = tl.maximum(m, tl.max(z, 0))
+        s = s * tl.exp(m - mn) + tl.sum(tl.exp(z - mn), 0)
+        m = mn
+    lse = m + tl.log(s)
+    t = tl.load(T + row)
+    tl.store(L + row, lse - tl.load(z_row + t).to(tl.float32))
+    for j in range(0, V, BLOCK):  # the gradient, (softmax - one-hot) scale
+        off = j + tl.arange(0, BLOCK)
+        z = tl.load(z_row + off, mask=off < V, other=0.0).to(tl.float32)
+        g = (tl.exp(z - lse) - (off == t).to(tl.float32)) * scale
+        tl.store(d_row + off, g.to(DZ.dtype.element_ty), mask=off < V)
+
+
+class CE(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, z, t):
+        z = z if z.stride(-1) == 1 else z.contiguous()
+        n, V = z.shape
+        loss, dz = torch.empty(n, device=z.device), torch.empty_like(z)
+        _ce[(n,)](z, t, loss, dz, V, z.stride(0), 1.0 / n, BLOCK=min(1024, triton.next_power_of_2(V)))
+        ctx.save_for_backward(dz)
+        return loss.mean()
+
+    @staticmethod
+    def backward(ctx, g):
+        (dz,) = ctx.saved_tensors
+        return dz.mul_(g), None
+
+
+def ce(z, t):
+    """The mean cross-entropy of logits z (n, V) at targets t (n,), read in fp32 whatever z's dtype,
+    and its gradient in z's dtype, one kernel (a row a program, so runs repeat) in place of a copy
+    to fp32, the log-softmax and their backwards."""
+    if not z.is_cuda:
+        return F.cross_entropy(z.float(), t)
+    return CE.apply(z, t)
+
+
 def relu2(a):
     """relu(a)^2, one kernel each way, in fp32 or bf16."""
     if not (a.is_cuda and a.dtype in (torch.float32, torch.bfloat16)):

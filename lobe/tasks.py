@@ -32,6 +32,7 @@ import torch._inductor.config
 import torch.nn.functional as F
 from torch.utils._pytree import tree_flatten, tree_map
 
+from lobe.kernels import ce
 from lobe.layer import Net, cosine, params
 
 DEV = "cuda"
@@ -126,14 +127,15 @@ def variant(name):
 @torch.compile(dynamic=False)  # a static graph a shape: the same kernels whatever was compiled before
 def orthogonal(G, m, mu: float):
     """Nesterov momentum, then Newton-Schulz to the nearest semi-orthogonal matrix (Jordan's
-    quintic, 5 steps) for a batch of wide matrices; the RMS scaled to AdamW's (0.2 sqrt(width))."""
+    quintic, 5 steps, in bf16) for a batch of wide matrices; the RMS scaled to AdamW's (0.2
+    sqrt(width))."""
     m.lerp_(G, 1 - mu)
     X = G.lerp(m, mu)
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
+    X = (X / (X.norm(dim=(-2, -1), keepdim=True) + 1e-7)).bfloat16()
     for _ in range(5):
         A = X @ X.mT
         X = 3.4445 * X + (-4.7750 * A + 2.0315 * A @ A) @ X
-    return X * (0.2 * X.shape[-1] ** 0.5)
+    return X.float() * (0.2 * X.shape[-1] ** 0.5)
 
 
 class Muon(torch.optim.Optimizer):
@@ -260,7 +262,7 @@ def step(net, x, states):
     """Forward and backward on a batch of byte windows; returns the new states."""
     with amp():
         o, new = net(x[:, :-1], states)
-        loss = F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten())
+        loss = ce(o.flatten(0, 1), x[:, 1:].flatten())
     loss.backward()
     return new
 
@@ -380,13 +382,15 @@ def text(
     window=256,
     wd=0.05,
     minutes=None,
+    decay="cosine",
 ):
     """Each learner on the same draws; a carried one trains on `chunks` consecutive chunks of T a
     stream and is validated as 16 contiguous streams with its state kept. jump: the chance a stream
     moves to a random place at a chunk's start, its state kept, so a context switch is seen in
     training. window: the validation windows and chunks, apart from the training span T. wd: weight
-    decay. minutes: the steps set from the step time at step 100, for that much training. Parameter
-    golf's data: every score is the packed artifact's."""
+    decay. minutes: the steps set from the step time at step 100, for that much training. decay:
+    the rate after warmup, "cosine" to 2% or "linear" to 0. Parameter golf's data: every score is
+    the packed artifact's."""
     tr, va, V, w = corpus(data)
     golf = w is not None  # parameter golf's bits per byte, on its whole validation set
     v, wv = va[:1_000_001], (w[:1_000_001] if golf else None)  # the curve's, and FineWeb's reset score
@@ -406,7 +410,7 @@ def text(
         s = 0
         while s < steps:
             for opt in opts:
-                cosine(opt, s, steps, lr)
+                cosine(opt, s, steps, lr, linear=decay == "linear")
             start = chunk == 0
             if start:
                 i = torch.randint(0, len(tr) - chunks * T - 1, (batch,), device=DEV, generator=g)
@@ -569,19 +573,32 @@ def validate(net, va, T, w=None):
     return per_byte(tot.item(), n * T, w)
 
 
-@torch.no_grad()
-def contiguous(net, va, T, streams=16, w=None):
+def contiguous(net, va, T, streams=16, w=None, ttt=0.0):
     """Bits a character on validation read as contiguous streams, every state carried; each
-    stream's first input is the last target of the one before, so every byte is scored once."""
+    stream's first input is the last target of the one before, so every byte is scored once. ttt:
+    each chunk, once scored, trains the weights a step at that constant rate on the training
+    optimizers (score-first test-time training); the weights are restored after."""
     net.eval()
     per = (len(va) - 1) // streams // T
     states, tot = [()] * len(net.layers), 0.0
     at = torch.arange(streams, device=DEV)[:, None] * per * T + torch.arange(T + 1, device=DEV)
+    if ttt:
+        kept, opts = {k: v.clone() for k, v in net.state_dict().items()}, optimizers(net, ttt)
     for j in range(per):
         x = va[at + j * T].long()
-        with amp():
+        with torch.set_grad_enabled(bool(ttt)), amp():
             o, states = net(x[:, :-1], states)
-        tot += F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten(), reduction="sum")
+            loss = F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten(), reduction="sum")
+        tot += loss.detach()
+        if ttt:  # the chunk is scored: now learn from it
+            (loss / x[:, 1:].numel()).backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+            for opt in opts:
+                opt.step()
+                opt.zero_grad()
+            states = tree_map(lambda t: t.detach() if isinstance(t, torch.Tensor) else t, states)
+    if ttt:
+        net.load_state_dict(kept)
     return per_byte(tot.item(), streams * per * T, w)
 
 
@@ -606,6 +623,21 @@ def pack(net, cap):
             break
     dq = {k: (v[0] * v[1].float() if isinstance(v, tuple) else v).view(sd[k].shape).to(DEV) for k, v in q.items()}
     return blob, bits, dq
+
+
+def score(name, data, ttt=(0.0,), prefix=None, **tag):
+    """A saved run on parameter golf's data, packed and carried over its validation set (the first
+    `prefix` positions if given), at each test-time training rate in ttt (0: none)."""
+    _, va, V, w = corpus(data)
+    va, w = (va, w) if prefix is None else (va[: prefix + 1], w[: prefix + 1])
+    net = load(name, data, V, **tag)
+    code = sum(len(f.read_bytes()) for f in Path(__file__).parent.glob("*.py"))
+    blob, bits, dq = pack(net, 16_000_000 - code)
+    net.load_state_dict(dq)
+    for r in ttt:
+        t0 = time.time()
+        print(f"{data} {name}: packed at {bits} bits, {len(blob) + code:,} bytes; test-time rate {r:g}: carried "
+              f"{contiguous(net, va, 1024, 32, w, r):.4f} bits a byte ({time.time() - t0:.0f} s)", flush=True)  # fmt: skip
 
 
 @torch.no_grad()
@@ -849,7 +881,7 @@ def agent(names, env="maze", envs=256, d=64, layers=2, seed=0):
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser()
-    p.add_argument("task", choices=("text", "persist", "write", "serve", "mnist", "maze", "cartpole"))
+    p.add_argument("task", choices=("text", "persist", "write", "serve", "score", "mnist", "maze", "cartpole"))
     p.add_argument("names", nargs="*", default=["lobe", "transformer"])
     p.add_argument("--data", default="shakespeare")
     p.add_argument("--T", type=int, default=256)
@@ -865,6 +897,9 @@ if __name__ == "__main__":
     p.add_argument("--wd", type=float, default=0.05, help="weight decay")
     p.add_argument("--layers", type=int, default=4)
     p.add_argument("--steps", type=int, default=2500)
+    p.add_argument("--decay", default="cosine", choices=("cosine", "linear"), help="text: the rate after warmup")
+    p.add_argument("--ttt", type=float, nargs="*", default=[0.0], help="score: test-time training rates")
+    p.add_argument("--prefix", type=int, help="score: the first this many validation positions")
     p.add_argument("--prompt", default="Once upon a time", help="write: the story's start")
     p.add_argument("--n", type=int, default=1, help="write: stories at once")
     p.add_argument("--temp", type=float, default=0.8, help="write: sampling temperature")
@@ -891,9 +926,13 @@ if __name__ == "__main__":
             layers=a.layers,
             steps=a.steps,
             minutes=a.minutes,
+            decay=a.decay,
         )
     elif a.task == "persist":
         persist(a.names, a.data, lr=a.lr, jump=a.jump, d=a.d, layers=a.layers)
+    elif a.task == "score":
+        score(a.names[0], a.data, a.ttt, a.prefix, lr=a.lr, seed=a.seed, chunks=a.chunks, jump=a.jump, d=a.d,
+              batch=a.batch, T=a.T, wd=a.wd, layers=a.layers, steps=a.steps)  # fmt: skip
     elif a.task in ("write", "serve"):
         tag = dict(lr=a.lr, seed=a.seed, chunks=a.chunks, jump=a.jump, d=a.d, batch=a.batch, T=a.T, wd=a.wd,
                    layers=a.layers, steps=a.steps)  # fmt: skip

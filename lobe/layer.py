@@ -21,6 +21,11 @@ def full(t: torch.Tensor) -> torch.Tensor:
     return t.float() if t.dtype in (torch.bfloat16, torch.float16) else t
 
 
+def lowp(t: torch.Tensor) -> torch.Tensor:
+    """t in autocast's dtype while it is on: one cast for every product that reads t, not one each."""
+    return t.to(torch.get_autocast_dtype("cuda")) if t.is_cuda and torch.is_autocast_enabled("cuda") else t
+
+
 _ON = {}
 
 
@@ -86,6 +91,21 @@ def agree(R, Wm, w, H: int):
     rest = cross.sum(-1, keepdim=True) - 2 * cross + own  # |sum of the others|^2
     cos = (cross - own) / ((own * rest).clamp_min(1e-12).sqrt())
     return (R.unflatten(-1, (H, -1)) * (2 * torch.sigmoid(w[0] * cos + w[1]))[..., None]).flatten(-2)
+
+
+@torch.compile(dynamic=False)
+def gated(zg, u):
+    """The latch's terms, 1 - g and g u with g = sigmoid(zg), in fp32: one kernel each way."""
+    g = torch.sigmoid(zg.float())
+    return 1 - g, g * u.float()
+
+
+@torch.compile(dynamic=False)
+def causal(xin, w, b):
+    """The depthwise convolution (`nn.Conv1d` with groups = d, weight (d, 1, K)) over (B, T + K - 1, d)
+    channels-last, out_t = b + sum_j w_j xin_{t + j}: one kernel each way, no transposes."""
+    T = xin.shape[1] - w.shape[-1] + 1
+    return b + sum(w[:, 0, j] * xin[:, j : j + T] for j in range(w.shape[-1]))
 
 
 @torch.compile(dynamic=False)
@@ -316,8 +336,8 @@ class Lobe(nn.Module):
         B, T, d = h.shape
         lag = max(self.cw - 1, 0)
         xin = torch.cat([x0.new_zeros(B, lag, d) if tail is None else tail, x0], 1)
-        cv = None if self.conv is None else self.conv(xin.transpose(1, 2)).transpose(1, 2)
-        x = x0 if cv is None else x0 + cv
+        cv = None if self.conv is None else causal(xin, self.conv.weight, self.conv.bias)
+        x = lowp(x0 if cv is None else x0 + cv)
         fast_raw = self.W_f is not None or not self.hash  # the slow code stands alone
         if self.seq:  # the slow code runs last, on what this layer's other parts wrote
             out, ci = 0.0, None
@@ -351,8 +371,7 @@ class Lobe(nn.Module):
             if self.agree and R.dim():
                 R = agree(R, self.W_m[mode].weight, self.W_ag, self.fast_heads)
             if self.latch and i == 0:
-                g, u = torch.sigmoid(full(self.W_g(x))), full(u)
-                sl = lscan(1 - g, g * u, state[nm + 1] if state else None)
+                sl = lscan(*gated(self.W_g(x), u), state[nm + 1] if state else None)
                 latch = sl[:, -1]
                 o = torch.sigmoid(full(self.W_o(x)))
                 if self.hash:
@@ -852,8 +871,8 @@ KINDS = {"lobe": Lobe, "transformer": Block, "lstm": Recurrent, "gdn": GatedDelt
 
 
 class Lookup(torch.autograd.Function):
-    """W[x], its gradient a one-hot product in fp32: CUDA's embedding backward adds with atomics,
-    so repeats of a run would differ."""
+    """W[x], its gradient each row's positions summed in order (stably sorted, prefix sums in fp64):
+    CUDA's embedding backward adds with atomics, so repeats of a run would differ."""
 
     @staticmethod
     def forward(ctx, x, W):
@@ -864,11 +883,11 @@ class Lookup(torch.autograd.Function):
     @staticmethod
     def backward(ctx, g):
         (x,) = ctx.saved_tensors
-        tf32 = torch.backends.cuda.matmul.allow_tf32
-        torch.backends.cuda.matmul.allow_tf32 = False
-        dW = F.one_hot(x.flatten(), ctx.V).to(g.dtype).T @ g.flatten(0, -2)
-        torch.backends.cuda.matmul.allow_tf32 = tf32
-        return None, dW
+        x, g = x.flatten(), g.flatten(0, -2)
+        xs, order = x.sort(stable=True)
+        c = F.pad(g[order].double().T.cumsum(1), (1, 0))  # c[:, i]: the first i sorted rows' sum
+        S = c[:, torch.searchsorted(xs, torch.arange(ctx.V, device=x.device), right=True)]  # rows <= v
+        return None, (S - F.pad(S[:, :-1], (1, 0))).T.to(g.dtype)
 
 
 class Embedding(nn.Embedding):
@@ -958,11 +977,9 @@ def params(m):
     return sum(p.numel() for p in m.parameters())
 
 
-def cosine(opt, step, total, lr, warm=100):
-    f = (
-        step / warm
-        if step < warm
-        else 0.5 * (1 + math.cos(math.pi * (step - warm) / max(1, total - warm)))
-    )
+def cosine(opt, step, total, lr, warm=100, linear=False):
+    """Linear warmup, then a cosine to 2% of lr (2% the floor throughout), or (linear) a line to 0."""
+    t, n = step - warm, max(1, total - warm)
+    f = step / warm if step < warm else (1 - t / n if linear else 0.5 * (1 + math.cos(math.pi * t / n)))
     for g in opt.param_groups:
-        g["lr"] = lr * max(f, 0.02)
+        g["lr"] = lr * (f if linear else max(f, 0.02))

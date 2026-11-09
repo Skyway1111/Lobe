@@ -802,33 +802,65 @@ best bits per byte on FineWeb's first 50,000 documents from a 16,000,000-byte ar
 compressed weights), its leaderboard trained 10 minutes on 8 H100s. Its data is sp1024 tokens
 (a 1,024-piece SentencePiece BPE); `fineweb` decodes them to the bytes its metric counts (each
 document after a 0 byte for its BOS, scored but not counted, as its BOS token is), 151,080,891 in
-validation, equal to the challenge's own count; `fineweb-sp1024` reads the tokens, each standing
-for its piece's bytes. Scored on the whole validation set carried (32 streams), the artifact
-`pack`'s rows rounded to the most bits that fit the cap (8 here) and lzma'd, plus `lobe/*.py`. On
-the 5080, 10 minutes each (`--minutes`), one seed, the TinyStories candidate at 3e-3:
+validation, equal to the challenge's own count; `fineweb-sp<V>` reads tokens, each standing for
+its piece's bytes. `vocabulary` trains an sp4096 BPE on the first 100,000 training documents,
+identity-normalized and so lossless on the decoded bytes (validation rebuilt from its pieces byte
+for byte), 3.32 bytes a token against sp1024's 2.44. Scored on the whole validation set carried
+(32 streams), the artifact `pack`'s rows rounded to the most bits that fit the cap and lzma'd,
+plus `lobe/*.py`. On the 5080, 10 minutes of training each (`--minutes`), one seed, the
+TinyStories candidate at d 512:
 
 | | steps | bits a byte, packed | artifact |
 |---|---|---|---|
-| Lobe on bytes (12.9M) | 15,000 x 16 x 1,024 bytes, 39.3 ms | 1.4201 | 12.13 MB |
+| Lobe on bytes (12.9M), 3e-3 | 15,000, 39.3 ms | 1.4201 | 12.13 MB |
 | the challenge's baseline transformer (17.1M, sp1024), its 524,288-token batch | 518, 1,159 ms | 1.4696 | 10.32 MB |
 | the same at 131,072 tokens | 1,773, 339 ms | 1.3797 | 14.74 MB |
-| Lobe on sp1024 (13.7M) | 14,499 x 16 x 1,024 tokens, 41.4 ms | 1.3641 | 12.90 MB |
+| Lobe on sp1024 (13.7M), 3e-3 | 14,499, 41.4 ms | 1.3641 | 12.90 MB |
+| Lobe on sp4096 (16.8M), 3e-3 | 12,538, 47.9 ms | 1.3491 | 15.85 MB |
+| the same at 6e-3 | 12,580 | 1.3415 | 15.82 MB |
+| its step at 35.7 ms (below) | 16,795 | 1.3267 | 15.82 MB |
+| the rate decayed linearly to 0, not by a cosine to 2% | 16,884 | 1.3236 | 15.82 MB |
+| test-time training at 1.2e-4 (below), the 16,795-step model | | 1.3212 | |
 
-On the same tokens the Lobe leads the transformer by 0.016 (1.3618 at 15,000 steps, 10.4 minutes);
-on bytes it trails by 0.040. A token
-stands for 2.44 bytes at nearly the byte step's cost, so in equal time the token Lobe reads 2.4
-times the text (about 600M bytes against 246M). Hypothesis: the read rate, not the 2.4-times-longer
-window, is the token input's 0.056; the check is the byte Lobe at 2.4 times the steps. Doubling the
-batch doubles the step (83.4 ms at 32 x 1,024): 16 x 1,024 already fills the card. A larger
-vocabulary carries more text a position: `vocabulary` trains an sp4096 BPE on the first 100,000
-training documents, identity-normalized and so lossless on the decoded bytes (validation rebuilt
-from its pieces byte for byte, 151,080,891 counted), 3.32 bytes a token against sp1024's 2.44. The
-baseline's step on 8 H100s is 43.5 ms (13,780 steps, 1.2244 packed): the challenge's budget is 26.6
-times this card's 10 minutes, so its leaderboard numbers are not reachable here in 10. Rounding
-weights costs the trained token Lobe (first 4M validation tokens, paired) nothing at 8 bits, 0.0015
-at 6, 0.0065 at 5 and 0.032 at 4 (lzma'd weights 12.7, 9.4, 7.9 and 6.0 MB): at 6 bits 16 MB holds
-about 21M parameters. Untried: sp4096, a larger model in longer runs, quantization-aware
-training, rates and the training window on this data.
+On the same tokens the Lobe leads the transformer by 0.016; on bytes it trails by 0.040. The
+vocabulary sets the bytes a step reads, and per byte read the inputs learn alike: sp4096 at step
+1,500 (81.6M bytes read) 1.592 and sp1024 at 2,000 (79.8M) 1.593; bytes at 2,000 (32.8M) 1.660
+and sp1024 at 1,000 (39.9M) 1.673 (each curve on its own first 1M tokens, so the prefixes differ).
+Training windows of 2,048 tokens (8 a step) read 1.3642 carried against 1.3641: the memory gains
+nothing from longer training windows; hypothesis: its reach is bounded by its capacity, not the
+span it trains on (the check: loss by distance in a long carried stream for both). Six layers at
+equal parameters (the slow code 1,280 wide, memories in the top two) read 1.3334 (packed at 7
+bits): equal per step (1.569 at step 2,000 against 1.565-1.577), each step 15% longer for two more
+latches. Doubling the batch doubles the step (83.4 ms at 32 x 1,024): 16 x 1,024 fills the card.
+
+Rates. sp1024 at 2e-3, 3e-3 and 4.5e-3: 1.3689, 1.3641, 1.3609. sp4096 at 3e-3, 4.5e-3, 6e-3, 9e-3
+and 1.2e-2: 1.3491, 1.3448, 1.3415, 1.5048 and 1.4018; higher rates trail mid-run (1.565 against
+1.556 at step 2,000) and lead at the end, the gain collected in the decay. At 9e-3 validation
+jumped from 1.629 to 3.188 between steps 1,500 and 2,000 and never recovered: 6e-3 is the edge of
+stability, not of convergence. The diverged model's grown parameters are layers 2-3's LayerNorm
+gains and biases, write-rate biases and convolution; which one starts it is unmeasured.
+
+The step, 47.9 to 35.7 ms (benchmarks.md): Muon's Newton-Schulz in bf16; the embedding's
+backward as a sorted segment sum (fp64 prefix sums, bit-repeatable) in place of a one-hot fp32
+product (69 GFLOP at 4,096); the cross-entropy and its gradient one kernel from the bf16 logits; a
+layer's input cast to bf16 once for every product that reads it; the convolution channels-last
+(no transposes); the latch's gates one kernel. The curve at equal steps is unchanged (1.565 at
+step 2,000 before and after the first four), so the gain is the steps: 1.3415 to 1.3313 at 40.3
+ms, 1.3267 at 35.7.
+
+Test-time training (`contiguous`'s ttt, `tasks score`): each chunk of the carried evaluation, once
+scored, trains the weights a step on the training optimizers at a constant rate, legal since its
+tokens are already graded; 107 s over the set. On the first 8M validation tokens it gains 0.0029-0.0037
+anywhere from 3e-5 to 3e-4 (1.3348, 1.3343, 1.3341, 1.3340, 1.3348 at 3e-5, 6e-5, 1e-4, 1.5e-4,
+3e-4; 1e-3 costs 0.007), over the set 0.0055. Hypothesis: a step size five times smaller gaining
+alike means the gain is a few fast parameters (the AdamW-trained biases and gains following
+validation's statistics); the check is training each optimizer's group alone.
+
+Rounding weights costs the trained sp1024 Lobe (first 4M validation tokens, paired) nothing at 8
+bits, 0.0015 at 6, 0.0065 at 5 and 0.032 at 4: at 6 bits 16 MB holds about 21M parameters. The
+baseline's step on 8 H100s is 43.5 ms (13,780 steps, 1.2244 packed): the challenge's budget is
+26.6 times this card's 10 minutes. Untried: FP8 products, a larger vocabulary, carried training
+chunks, stabilizing past 6e-3, quantization-aware training, a larger model in longer runs.
 
 **Trials.** Section 1's table holds the current layer's. On the earlier two-code layer at 2e-3
 (1.901 carried), choices the current layer keeps: no phase rings 1.829 (rings 4 of 16: 1.846);
