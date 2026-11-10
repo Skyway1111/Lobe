@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from functools import partial
 
 import torch
 import torch.nn.functional as F
@@ -100,12 +101,22 @@ def gated(zg, u):
     return 1 - g, g * u.float()
 
 
+def rows(x, *ws):
+    """x (G B, T, d) as (G, B, T, d) beside G layers' stacked per-channel weights (G, d, ...), each as
+    (G, 1, 1, d, ...): what broadcasts a group's own weights over its part of the batch."""
+    return x.unflatten(0, (ws[0].shape[0], -1)), *(w[:, None, None] for w in ws)
+
+
 @torch.compile(dynamic=False)
 def causal(xin, w, b):
     """The depthwise convolution (`nn.Conv1d` with groups = d, weight (d, 1, K)) over (B, T + K - 1, d)
-    channels-last, out_t = b + sum_j w_j xin_{t + j}: one kernel each way, no transposes."""
-    T = xin.shape[1] - w.shape[-1] + 1
-    return b + sum(w[:, 0, j] * xin[:, j : j + T] for j in range(w.shape[-1]))
+    channels-last, out_t = b + sum_j w_j xin_{t + j}: one kernel each way, no transposes. Weights
+    (G, d, 1, K) and (G, d): G layers' (`Lobe`'s groups)."""
+    T, K = xin.shape[1] - w.shape[-1] + 1, w.shape[-1]
+    if w.dim() == 4:
+        xin, w, b = rows(xin, w, b)
+        return (b + sum(w[..., 0, j] * xin[:, :, j : j + T] for j in range(K))).flatten(0, 1)
+    return b + sum(w[:, 0, j] * xin[:, j : j + T] for j in range(K))
 
 
 @torch.compile(dynamic=False)
@@ -113,8 +124,54 @@ def mixed(h, out, cv, w, b):
     """The sequential block's stream and the slow code's input, h + out and LN2(h + out) + cv, one
     kernel each way."""
     h = h + out
-    x = F.layer_norm(h, h.shape[-1:], w, b)
+    x = norm(h, w, b)
     return h, x if cv is None else x + cv
+
+
+def norm(x, w, b):
+    """LayerNorm over the last axis; w and b (G, d): G layers', each on its part of the batch."""
+    if w.dim() == 1:
+        return F.layer_norm(x, x.shape[-1:], w, b)
+    x, w, b = rows(F.layer_norm(x, x.shape[-1:]), w, b)
+    return (x * w + b).flatten(0, 1)
+
+
+class Linears(nn.Module):
+    """G linear maps as one product: the batch's g-th of G equal parts through map g, x (G B, ..., i)
+    to (G B, ..., o); each initialized as `nn.Linear`."""
+
+    def __init__(self, G, i, o, bias=True):
+        super().__init__()
+        ls = [nn.Linear(i, o, bias=bias) for _ in range(G)]
+        self.weight = nn.Parameter(torch.stack([m.weight for m in ls]))
+        self.bias = nn.Parameter(torch.stack([m.bias for m in ls])) if bias else None
+        self.out_features = o
+
+    def forward(self, x):
+        G, o, i = self.weight.shape
+        x3, w = x.reshape(G, -1, i), self.weight.mT
+        y = torch.bmm(x3, w.to(x3.dtype)) if self.bias is None else torch.baddbmm(self.bias[:, None].to(x3.dtype), x3, w.to(x3.dtype))
+        return y.view(*x.shape[:-1], o)
+
+
+class Norms(nn.Module):
+    """G LayerNorms, each on its part of the batch (`norm`)."""
+
+    def __init__(self, G, d):
+        super().__init__()
+        self.weight, self.bias, self.normalized_shape = nn.Parameter(torch.ones(G, d)), nn.Parameter(torch.zeros(G, d)), (d,)
+
+    def forward(self, x):
+        return norm(x, self.weight, self.bias)
+
+
+class Convs(nn.Module):
+    """G depthwise convolutions' weights, each initialized as `nn.Conv1d`'s (`causal` runs them)."""
+
+    def __init__(self, G, d, K):
+        super().__init__()
+        cs = [nn.Conv1d(d, d, K, groups=d) for _ in range(G)]
+        self.weight, self.bias = nn.Parameter(torch.stack([c.weight for c in cs])), nn.Parameter(torch.stack([c.bias for c in cs]))
 
 
 class Lobe(nn.Module):
@@ -141,14 +198,19 @@ class Lobe(nn.Module):
     term, so it processes what this layer retrieved (needs the fast code apart: fast_N). st: the
     fast code and recall's query straight-through, forward their top k, backward as the code over
     every unit (relu(a) / |relu(a)|), so a read has a gradient toward an address it did not
-    select (solved densely)."""
+    select (solved densely). groups G: G independent layers as one, their weights stacked on a
+    leading axis and the batch G equal parts, part g through layer g, so each kernel runs all G
+    (an agent's modules, a population); plain codes only."""
 
     def __init__(self, d, N=None, k=None, fast_N=None, fast_k=None, modes=("predict", "recall"),
                  usage=True, rings=16, quats=0, quiet=True, beta_max=1.0, chunk=256, dv=None,
                  conv=4, raw=False, latch=False, hash=True, exact=False, bits=32, forget=None,
                  bregs=0, square=False, write=0, pk=0, fast_dv=None, state_bits=32, fast_heads=1,
-                 pk_rank=0, aregs=None, agree=False, seq=False, st=False):  # fmt: skip
+                 pk_rank=0, aregs=None, agree=False, seq=False, st=False, groups=1):  # fmt: skip
         super().__init__()
+        assert groups == 1 or not (pk or agree), "groups: plain codes only"
+        self.groups = groups
+        Linear = nn.Linear if groups == 1 else partial(Linears, groups)
         self.chunk = chunk
         self.N = N or 4 * d
         self.k = k or max(1, self.N // 16)
@@ -160,55 +222,55 @@ class Lobe(nn.Module):
         self.forget, self.bregs = forget, bregs
         self.square = square
         if bregs:  # Boolean registers: each step one of s, 1 - s, 0, 1 (straight-through)
-            self.W_bs = nn.Linear(d, 4 * bregs)
-            self.W_br = nn.Linear(bregs, d, bias=False)
+            self.W_bs = Linear(d, 4 * bregs)
+            self.W_br = Linear(bregs, d, bias=False)
         self.aregs = dict(aregs or {})
-        self.W_as = nn.ModuleDict({str(p): nn.Linear(d, n * 2 * p) for p, n in self.aregs.items()})
-        self.W_ar = nn.ModuleDict({str(p): nn.Linear(n * p, d, bias=False) for p, n in self.aregs.items()})
-        self.ln = nn.LayerNorm(d)
+        self.W_as = nn.ModuleDict({str(p): Linear(d, n * 2 * p) for p, n in self.aregs.items()})
+        self.W_ar = nn.ModuleDict({str(p): Linear(n * p, d, bias=False) for p, n in self.aregs.items()})
+        self.ln = nn.LayerNorm(d) if groups == 1 else Norms(groups, d)
         self.cw, dv = conv, dv or d
-        self.conv = nn.Conv1d(d, d, conv, groups=d) if conv > 1 else None  # fed the last cw-1 first
+        self.conv = (nn.Conv1d(d, d, conv, groups=d) if groups == 1 else Convs(groups, d, conv)) if conv > 1 else None  # fed the last cw-1 first
         self.fast_heads = fast_heads if hash else 1
-        self.W_e = nn.Linear(d, self.N)
-        self.slow = nn.Linear(self.N, d, bias=False)
+        self.W_e = Linear(d, self.N)
+        self.slow = Linear(self.N, d, bias=False)
         pk = (pk, pk) if isinstance(pk, int) else pk
         if pk[0]:
             assert pk[0] * pk[1] == fast_N, "pk addresses an m1 x m2 grid of the fast units"
-        self.W_f = ((ProductKey(d, *pk, fast_heads, pk_rank) if pk[0] else nn.Linear(d, fast_N))
+        self.W_f = ((ProductKey(d, *pk, fast_heads, pk_rank) if pk[0] else Linear(d, fast_N))
                     if fast_N and hash else None)  # fmt: skip
         self.fast_dv, self.state_bits = (fast_dv if hash else None), state_bits
         fdv = fast_dv or dv
         if latch:  # s_t = (1 - g_t) s_{t-1} + g_t u_t of the first compartment's values, a gate
             # per value, read through its own map; a scalar read gate on it and on the fast read
-            self.W_g, self.W_o = nn.Linear(d, dv), nn.Linear(d, 2 if hash else 1)
-            self.W_l = nn.Linear(dv, d, bias=False)
+            self.W_g, self.W_o = Linear(d, dv), Linear(d, 2 if hash else 1)
+            self.W_l = Linear(dv, d, bias=False)
             with torch.no_grad():  # time constants log-uniform over 1 to 256 steps at the start
                 gate = torch.logspace(0, -math.log10(256), dv)
                 self.W_g.bias.copy_(torch.logit(gate.clamp(1e-4, 1 - 1e-4)))
-        self.W_q = nn.Linear(d, fast_N or self.N) if hash and "recall" in self.modes else None
-        self.W_u = nn.ModuleDict({m: nn.Linear(d, dv, bias=False) for m in self.modes})
-        self.W_b = nn.ModuleDict({m: nn.Linear(d, self.fast_heads) for m in self.modes} if hash else {})
+        self.W_q = Linear(d, fast_N or self.N) if hash and "recall" in self.modes else None
+        self.W_u = nn.ModuleDict({m: Linear(d, dv, bias=False) for m in self.modes})
+        self.W_b = nn.ModuleDict({m: Linear(d, self.fast_heads) for m in self.modes} if hash else {})
 
         if self.fast_dv:  # F's own values; W_u then feeds the latch alone
-            self.W_uf = nn.ModuleDict({m: nn.Linear(d, fdv, bias=False) for m in self.modes})
+            self.W_uf = nn.ModuleDict({m: Linear(d, fdv, bias=False) for m in self.modes})
         self.W_m = nn.ModuleDict(
-            {m: nn.Linear(fdv, d, bias=False) for m in self.modes} if hash else {}
+            {m: Linear(fdv, d, bias=False) for m in self.modes} if hash else {}
         )
         self.agree = agree
         if agree and hash:  # each memory's read gated by its agreement with the others', 1 at the start
             self.W_ag = nn.Parameter(torch.zeros(2, self.fast_heads))
         self.write = write if hash else 0
         if self.write:  # zero: rho = 2 sigmoid(0) = 1, the coupled rule, at the start
-            self.W_w = nn.ModuleDict({m: nn.Linear(d, fdv) for m in self.modes})
+            self.W_w = nn.ModuleDict({m: Linear(d, fdv) for m in self.modes})
             for lin in self.W_w.values():
                 nn.init.zeros_(lin.weight), nn.init.zeros_(lin.bias)
         self.exact = exact  # quaternion rings snap to the binary icosahedral group
         if rings:
-            self.W_th = nn.Linear(d, rings)
-            self.W_p = nn.Linear(2 * rings, d, bias=False)
+            self.W_th = Linear(d, rings)
+            self.W_p = Linear(2 * rings, d, bias=False)
         if quats:
-            self.W_om = nn.Linear(d, 3 * quats)
-            self.W_r = nn.Linear(9 * quats, d, bias=False)
+            self.W_om = Linear(d, 3 * quats)
+            self.W_r = Linear(9 * quats, d, bias=False)
         if quiet:  # rings, registers and recall start nearly unread: read only where reading pays
             with torch.no_grad():
                 for lin in self.W_ar.values():  # read at once, useless ones fit counts inexactly
@@ -225,7 +287,7 @@ class Lobe(nn.Module):
         assert not (st and pk[0]), "st: a plain fast code"
         if seq:
             assert fast_N or not (hash and self.modes), "seq needs the fast code apart (fast_N)"
-            self.ln2 = nn.LayerNorm(d)
+            self.ln2 = nn.LayerNorm(d) if groups == 1 else Norms(groups, d)
 
     def compartment(self, mode, f, q, N, x, st, soft=(None, None)):  # noqa: PLR0913
         """One fast compartment over the sequence: delta_t = beta_t (u_t - F_{t-1} key_t),
@@ -437,7 +499,7 @@ class Lobe(nn.Module):
         """The slow compartment's output and the slow code's (indices, values) for a fast
         compartment that shares it; dense and squared under bf16 autocast, one fused kernel each
         way (`squared`)."""
-        if (self.raw and fast_raw and self.square and self.k >= self.N and x.is_cuda
+        if (self.groups == 1 and self.raw and fast_raw and self.square and self.k >= self.N and x.is_cuda
                 and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16):
             return squared(x, self.W_e.weight, self.W_e.bias, self.slow.weight), None
         c, ci = self.slow_code(x, fast_raw)
