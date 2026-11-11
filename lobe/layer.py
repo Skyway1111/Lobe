@@ -1,4 +1,4 @@
-"""The Lobe layer (design.md section 1) and its comparators on one residual-stream interface.
+"""The Lobe layer (architecture.md) and its comparators on one residual-stream interface.
 
 Every layer maps (h, state) to (h, state). state None: no carry; (): start a carry; otherwise the
 last call's, so consecutive chunks match one call over their concatenation.
@@ -176,8 +176,8 @@ class Convs(nn.Module):
 
 class Lobe(nn.Module):
     grown = 0  # splits of every fast unit so far (`split`): a serving-time setting
-    """design.md section 1. N, k: the code. fast_N, fast_k: the compartments' own code (section
-    2); without them the compartments share the slow code. dv: the width of the values the
+    """architecture.md, The layer. N, k: the code. fast_N, fast_k: the compartments' own code;
+    without them the compartments share the slow code. dv: the width of the values the
     compartments store (F is dv x N). conv: the causal convolution's width, 0 for none. beta_max 2
     gives the compartments' transitions negative eigenvalues. raw: the slow code unnormalized (two
     codes). latch: a gated integrator beside the compartments, with read gates on it and on the

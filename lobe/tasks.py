@@ -1,4 +1,4 @@
-"""The Lobe against its comparators on text, images and game agents (design.md section 5).
+"""The Lobe against its comparators on text, images and game agents (benchmarks.md).
 
     python -m lobe.tasks text --data enwik8 lobe-predict+carry transformer
     python -m lobe.tasks text --data fineweb-sp1024 lobe-...   # parameter golf
@@ -615,7 +615,7 @@ def documents(net, va, w, T=1024, B=32, ttt=0.0):
     """Bits a byte on validation with each document read from a fresh state: from its BOS (token 1,
     or the byte 0) through the next document's BOS, its last target, carried across its own chunks
     of T. Carried across documents instead, the earlier documents' state costs every position of
-    the next (design.md section 5). Documents go B at a time by length, a batch padded to a
+    the next (successes.md, parameter golf). Documents go B at a time by length, a batch padded to a
     multiple of 256 (four shapes to compile); ttt as in `contiguous`, a step a scored chunk."""
     net.eval()
     edges = (va == (0 if va.dtype == torch.uint8 else 1)).nonzero()[:, 0].tolist() + [len(va) - 1]

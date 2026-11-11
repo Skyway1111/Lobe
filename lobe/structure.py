@@ -1,4 +1,4 @@
-"""Stage 1 (design.md section 8): does the trained Lobe generalize by structure or by lookup?
+"""The structure tests (benchmarks.md): does the trained Lobe generalize by structure or by lookup?
 
 Each test trains on one split and scores exact answers on another the training never showed.
 Trained learners (d 64, 2 layers, AdamW) against a nearest-neighbour memory and an associative

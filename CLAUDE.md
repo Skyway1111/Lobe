@@ -3,21 +3,23 @@ One learning unit from raw bits: a transformer replacement built from the fly's 
 that is generic (can serve a text generator, an image classifier and a game agent, etc) measured against a transformer
 at matched size and training time.
 
-The bar, where the layer stands and the build order: [design.md](design.md). 
-Code:[architecture.md](architecture.md). 
-Speed: [benchmarks.md](benchmarks.md).
-Where loss comes from and the levers it suggests: [musings.md](musings.md).
+How the layer works now, the bar and the code: [architecture.md](architecture.md).
+Its numbers against other architectures: [benchmarks.md](benchmarks.md).
+What was tried and kept, and why: [successes.md](successes.md).
+What was tried and not kept, and why: [failures.md](failures.md).
+Upcoming experiments and changes: [to-do.md](to-do.md).
 
 ## Working rules
 
 - Commit straight to `main`, the only branch; no `master`.
 
-- A measurement goes in design.md (speed in benchmarks.md), replacing what it supersedes. History
-  lives in git.
+- A measurement goes in successes.md or failures.md, replacing what it supersedes; a comparison
+  against another architecture also updates benchmarks.md's tables, a change to how the layer works
+  architecture.md, and the item it settles leaves to-do.md. History lives in git.
 - Every part, width and number is on trial for size and speed: before a choice is kept, ask why
   it cannot be smaller or faster (a width halved, a precision lowered, a part removed, a step
   fused) and run the cheapest test that answers. A choice not yet tried stays listed as untried
-  in design.md's trials.
+  in to-do.md.
 - Every result, null or positive, carries its mechanism: why it fails or works, checked by a
   measurement that would have come out otherwise if the reason were wrong (a probe of the trained
   model, an ablation, a statistic of its codes or updates), not a loss alone. A reason not yet
@@ -49,7 +51,7 @@ Run from the repository root. Text and agent runs print their projected minutes 
 
 `data/` is untracked. Text: `enwik8` (Hutter Prize, unzipped), `shakespeare.txt` and TinyStories V2 (`tinystories/train.txt`, `valid.txt`, from huggingface.co/datasets/roneneldan/TinyStories). Parameter golf's FineWeb in `fineweb/`: its sp1024 shards `fineweb_{train,val}_*.bin` and `fineweb_1024_bpe.vocab` (huggingface.co/datasets/willdepueoai/parameter-golf, `datasets/`); `fineweb` decodes them to bytes once; `--data fineweb-sp<V>` builds an sp<V> vocabulary from those bytes on first use (`vocabulary`, needs `sentencepiece`). Images:
 MNIST's four `*-idx*-ubyte.gz` files. Text runs save `<data>-<learner>.pt` checkpoints there,
-which `persist`, `write` and `serve` load; `data/research-nov7/` holds design.md's raw runs.
+which `persist`, `write` and `serve` load; `data/research-nov7/` and `data/research-constraints/` hold earlier raw runs.
 
 
 ## Environment
