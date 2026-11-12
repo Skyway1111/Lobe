@@ -413,6 +413,29 @@ Fewer multiply-adds a byte:
   Hypothesis: the joint count is a search the 35-way target does not guide, a register holding one
   residue paying only once the readout decodes it against the other; the check is each residue as
   an auxiliary target.
+- **Nesting** (`nest`). The Lobe reads 0.88 at length 1,024 where an LSTM of half its parameters
+  reads 0.98-0.99 (benchmarks.md), and no ring or register changes it: phase rings 0.89-0.95, 2I
+  0.89-0.90, affine registers 0.83-0.87, Boolean registers 0.87-0.90. Where it misses (seed 0):
+  after a closer that empties the stack it is right on 0.36 of steps (the LSTM 1.00), 14% of
+  closers and two thirds of its error; with a bracket still open 0.91-0.99, falling with the
+  distance back to that bracket's opener (1.00 within 4 steps, 0.89 at 16-64, 0.65 at 64-256; the
+  LSTM 0.99 and 0.81). Hypothesis: it holds no count of depth that lasts 1,024 steps (the latch is a
+  leaky average), and the registers that could hold one get no gradient toward it from the top's
+  type, as mod 35's do not; the check is depth as an auxiliary target.
+- **A stack as a prefix product** (for `nest`: a register whose state is a 2 x 2 integer matrix, each
+  step times one of I, A, A^-1, B, B^-1 with A = [[1, 2], [0, 1]] and B = [[1, 0], [2, 1]], free
+  generators, so the running product is the stack of pushes and is back at the enclosing state
+  after any nested span; by doubling in int64, whose wraparound keeps every prefix exact where
+  float64 fails from depth 16). With the controller set by hand its read ((0, 1) M leans to y after
+  an A, to x after a B) is the top of the stack on every step through depth 32 and length 4,096.
+  Learned, four registers a layer read `nest` as the layer without them does: 0.84-0.90 at length
+  1,024 and 0.82-0.85 at depth 16 against 0.88 and 0.80-0.84 (3 seeds; the top as a one-hot or as
+  the matrix's direction alike). No register finds a push and its pop: each token settles on one
+  operation that is not its opener's inverse, also when a register's pushes are given (its closers
+  settle on A and B, never A^-1 and B^-1). The read pays only once every pop is right: with a share
+  q of the closers' steps right it is the top on 0.41, 0.51, 0.73 and 0.89 of steps at q 0, 0.5,
+  0.9 and 0.97 and on 1.00 at 1 (length 64), and the straight-through gradient prices one step
+  changed alone.
 - **One group for every count** (registers in PSL(2, F_29), each step four shears): chance on every
   count. The controller never settles (a symbol's commonest element takes 1-14% of its steps): a
   shear moved by one is an unrelated element, so the gradient has no path toward an order, where

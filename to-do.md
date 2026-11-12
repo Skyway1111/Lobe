@@ -33,7 +33,12 @@ Upcoming experiments and changes. A result moves to [successes.md](successes.md)
 - **Agents**: harder memory tasks; a real-time strategy environment (BroodWarBot's game), a frame as
   a set of entity tokens.
 - **Exact computation**: mod 35 on the three primes' bank (each residue as an auxiliary target); a
-  multiplier of composite order (Z_9 inside F_19's); nesting.
+  multiplier of composite order (Z_9 inside F_19's). Nesting (`nest`): an LSTM leads the Lobe (0.98
+  against 0.88 at length 1,024), two thirds of the gap at closers that empty the stack. First the
+  check that the gap is a missing depth count (depth as an auxiliary target for the affine
+  registers). A stack register is exact with its controller set by hand and is not learned, its
+  read paying only once every pop is right (failures.md): the open part is a controller whose
+  gradient sees a push and its pop together.
 - **Teachers in place of backprop after training**: the slow compartment keeps learning online from
   a local error. The identity path, measured as a trainer from scratch, is its candidate error. A
   logit-domain compartment keyed by the memories' codes is measured (failures.md): it matches

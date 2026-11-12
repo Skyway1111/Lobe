@@ -120,6 +120,19 @@ Tracking a running count, trained at length 64, scored at 1,024:
 | Lobe, 16 quaternion rings in 2I | 1.00 | 0.93-1.00 | 1.00 | 0.16 |
 | Lobe, registers over F_3, F_5 and F_7 (`aff357`) | 1.00 | 1.00 | 1.00 | 1.00 |
 
+Nesting (`nest`): the bracket type on top of a stack of two types, trained at length 64 and depth
+8 or less, scored on the steps after a closer, 2 seeds:
+
+| model | length 1,024, depth 8 | 256, depth 16 | 1,024, depth 16 |
+|---|---|---|---|
+| transformer | 0.30-0.46 | 0.78-0.79 | 0.34-0.52 |
+| LSTM (67k parameters) | 0.98-0.99 | 0.95 | 0.91-0.93 |
+| Lobe, no rings | 0.88 | 0.91-0.92 | 0.80-0.84 |
+| Lobe, 16 phase rings | 0.89-0.95 | 0.90 | 0.84-0.86 |
+| Lobe, 16 quaternion rings in 2I | 0.89-0.90 | 0.90-0.91 | 0.83 |
+| Lobe, registers over F_3, F_5 and F_7 | 0.83-0.87 | 0.89-0.90 | 0.84 |
+| Lobe, 16 Boolean registers | 0.87-0.90 | 0.91-0.92 | 0.84-0.85 |
+
 ## Step time
 
 A training step with its optimizers, replayed as one CUDA graph, each model at its own shape:

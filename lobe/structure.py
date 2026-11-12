@@ -22,6 +22,9 @@ least squares or written by the delta rule) given the same examples.
   behaviour but increment's and a held-out tenth; tested on increment at 8, 16 and 32 bits and on
   the held-out rules. `search`, every rule consistent with the demonstrations by majority, says
   what two demonstrations determine.
+- nest: brackets of two types, each step an opener or the innermost open one's closer; the type on
+  top of the stack after every step. Trained at length 64 and depth 8 or less, scored on the steps
+  after a closer at length 1,024 and depth 16.
 
     python -m lobe.structure [test ...] [--learners ...] [--seeds 3]
 """
@@ -92,8 +95,9 @@ LEARNERS = {
     },
     "transformer": None,
     "transformer-d80": None,
+    "lstm": None,
 }  # d80: more parameters than the Lobe's
-STEPS = {"combine": 2000, "rename": 3000, "compose": 1500, "increment": 3000, "recall": 3000}
+STEPS = {"combine": 2000, "rename": 3000, "compose": 1500, "increment": 3000, "recall": 3000, "nest": 3000}
 
 
 def bits(v, n=8):
@@ -112,7 +116,7 @@ def make(learner, inp, out, tokens):
     base, *flags = learner.split("+")
     kw, d = LEARNERS[base], 80 if base.endswith("d80") else D
     kw = None if kw is None else kw | {k: v for f in flags for k, v in FLAGS[f].items()}
-    return Net("transformer" if kw is None else "lobe", inp, out, d=d, layers=LAYERS, tokens=tokens,
+    return Net(base.split("-")[0] if kw is None else "lobe", inp, out, d=d, layers=LAYERS, tokens=tokens,
                **(kw or {})).to(DEV)  # fmt: skip
 
 
@@ -311,6 +315,42 @@ class Compose:
         return out
 
 
+# ------------------------------------------------------------------ nest
+class Nest:
+    """Brackets of K types: each step an opener, or the closer of the innermost open bracket; the
+    target is the type on top of the stack after the step (0: empty)."""
+
+    K, DEPTH = 2, 8
+    SPLITS = ((64, 8), (1024, 8), (256, 16), (1024, 16))  # length, depth at most
+
+    def draw(self, B, T=64, D=DEPTH):
+        K, r = self.K, torch.arange(B, device=DEV)
+        x, y = (torch.zeros(B, T, dtype=torch.long, device=DEV) for _ in range(2))
+        close = torch.zeros(B, T, dtype=torch.bool, device=DEV)
+        stack, dep = torch.zeros(B, D + 1, dtype=torch.long, device=DEV), torch.zeros(B, dtype=torch.long, device=DEV)
+        for t in range(T):
+            opn = ((torch.rand(B, device=DEV) < 0.5) | (dep == 0)) & (dep < D)
+            typ = torch.randint(K, (B,), device=DEV)
+            x[:, t] = torch.where(opn, typ, K + stack[r, (dep - 1).clamp_min(0)])
+            stack[r, dep] = torch.where(opn, typ, stack[r, dep])
+            dep = dep + torch.where(opn, 1, -1)
+            y[:, t] = torch.where(dep > 0, 1 + stack[r, (dep - 1).clamp_min(0)], 0)
+            close[:, t] = ~opn
+        return x, y, torch.ones_like(close), close
+
+    def score(self, net):
+        """Exact on the steps after a closer, where the answer is the bracket reopened, by length/depth."""
+        torch.manual_seed(1)
+        out = {}
+        with torch.no_grad():
+            for L, D in self.SPLITS:
+                hit = n = 0
+                for x, y, _, c in (self.draw(16, L, D) for _ in range(4)):
+                    hit, n = hit + (net(x)[0].argmax(-1) == y)[c].sum().item(), n + int(c.sum())
+                out[f"{L}/{D}"] = hit / n
+        return out
+
+
 # ------------------------------------------------------------------ increment
 class Increment:
     DEMO, W = 8, 4
@@ -483,6 +523,9 @@ def job(args):
         net = fit(
             make(learner, 2 * t.KEYS, 2 * t.KEYS, True), t.draw, steps, bce=False, lr=lr
         )
+    elif test == "nest":
+        t = Nest()
+        net = fit(make(learner, 2 * t.K, t.K + 1, True), t.draw, steps, bce=False)
     elif test == "rename":
         t = Rename()
         net = fit(make(learner, 12, 8, False), t.draw, steps, bce=True)
@@ -498,14 +541,8 @@ def table(test, rows):
     for name, runs in rows.items():
         cells = []
         for c in cols:
-            v = [r[c] for r in runs if c in r]
-            cells.append(
-                "-"
-                if not v
-                else f"{min(v):.2f}-{max(v):.2f}"
-                if max(v) - min(v) >= 0.005
-                else f"{v[0]:.2f}"
-            )
+            v = [f"{r[c]:.2f}" for r in runs if c in r]
+            cells.append("-" if not v else min(v) if min(v) == max(v) else f"{min(v)}-{max(v)}")
         print(f"{name:12s}" + "".join(f"{c:>13s}" for c in cells))
 
 
