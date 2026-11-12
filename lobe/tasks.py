@@ -2,6 +2,7 @@
 
     python -m lobe.tasks text --data enwik8 lobe-predict+carry transformer
     python -m lobe.tasks text --data fineweb-sp1024 lobe-...   # parameter golf
+    python -m lobe.tasks text --data code lobe-...             # Python sources, scored a file at a time
     python -m lobe.tasks persist --data enwik8 lobe-predict+carry
     python -m lobe.tasks mnist lobe transformer
     python -m lobe.tasks maze lobe lstm transformer
@@ -22,8 +23,10 @@ import io
 import itertools
 import lzma
 import math
+import sysconfig
 import time
 import urllib.parse
+import zlib
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +40,8 @@ from lobe.layer import Net, cosine, params
 
 DEV = "cuda"
 DATA = Path("data")
+PACKAGES = ("torch", "sympy", "scipy", "pandas", "sklearn", "numpy", "matplotlib", "networkx", "sqlalchemy", "xarray",
+            "numba")  # `code`'s, beside the standard library
 AMP = False  # bf16 autocast: projections and products in bf16; codes, solve and turns in fp32
 
 
@@ -273,6 +278,24 @@ def stories(path):
     return torch.frombuffer(bytearray(b"".join(b"\0" + s.strip() for s in raw if s.strip())), dtype=torch.uint8)
 
 
+def code(split):
+    """Python sources as bytes, each file after a 0 byte, in path order: this interpreter's standard
+    library and those of PACKAGES it has installed; validation is the files whose path's crc32 is 0
+    mod 16. Built once (`data/code/<split>.bytes`)."""
+    d = DATA / "code"
+    if not (d / f"{split}.bytes").exists():
+        root, parts = Path(sysconfig.get_paths()["stdlib"]), {"train": [], "valid": []}
+        for f in sorted(root.rglob("*.py")):
+            rel = f.relative_to(root)
+            b = f.read_bytes() if rel.parts[0] != "site-packages" or rel.parts[1] in PACKAGES else b""
+            if b.strip() and b"\0" not in b:
+                parts["valid" if zlib.crc32(rel.as_posix().encode()) % 16 == 0 else "train"].append(b"\0" + b)
+        d.mkdir(exist_ok=True)
+        for k, bs in parts.items():
+            (d / f"{k}.bytes").write_bytes(b"".join(bs))
+    return torch.from_numpy(np.fromfile(d / f"{split}.bytes", np.uint8))
+
+
 def pieces(vocab):
     """A FineWeb SentencePiece vocabulary's pieces as their bytes, the BOS (id 1) as a 0 byte."""
     p = [ln.split("\t")[0] for ln in (DATA / "fineweb" / f"fineweb_{vocab}_bpe.vocab").open(encoding="utf-8")]
@@ -348,8 +371,10 @@ def corpus(name, train=True):
     None for one each): enwik8's raw bytes split at 90M with the next 1M for validation;
     TinyStories V2, its validation file's first 1M; FineWeb's 50,000 validation documents whole,
     as bytes (`fineweb`) or SentencePiece tokens (`fineweb-sp1024`, the challenge's; `-sp<V>`, any
-    `vocabulary`); or Shakespeare's characters split 9:1. Training sequences are on the device in
-    their stored width; FineWeb's only if train."""
+    `vocabulary`); Python sources, every validation file whole (`code`); or Shakespeare's characters
+    split 9:1. Training sequences are on the device in their stored width; FineWeb's only if train."""
+    if name == "code":
+        return code("train").to(DEV), code("valid").to(DEV), 256, None
     if name.startswith("fineweb"):
         vocab = int(name.partition("-sp")[2] or 0)
         va = fineweb("val", vocab)
@@ -394,7 +419,8 @@ def text(
     the packed artifact's."""
     tr, va, V, w = corpus(data)
     golf = w is not None  # parameter golf's bits per byte, on its whole validation set
-    v, wv = va[:1_000_001], (w[:1_000_001] if golf else None)  # the curve's, and FineWeb's reset score
+    docs = golf or data == "code"  # scored a document at a time
+    v, wv = va[:1_000_001], (w[:1_000_001] if golf else None)  # the curve's, and a documents corpus's reset score
     for name in names:
         kind, kw, carry = variant(name)
         rule = kw.pop("opt", "muon")
@@ -457,9 +483,9 @@ def text(
             net.load_state_dict(dq)
             line += f"packed at {bits} bits {len(blob):,} + code {code:,} = {len(blob) + code:,} bytes"
             line += " (OVER THE CAP), " if len(blob) + code > 16_000_000 else ", "
-        line += f"reset {validate(net, v if golf else va, window, wv):.4f}"  # FineWeb: on its first 1M
-        if golf:  # its score: each document from a fresh state
-            line += f", documents {documents(net, va, w):.4f}"
+        line += f"reset {validate(net, v if docs else va, window, wv):.4f}"
+        if docs:  # the score: each document from a fresh state
+            line += f", documents {documents(net, va, w, slide=kind == 'transformer' and not carry):.4f}"
         elif carry or kind == "lobe":
             line += f", carried {contiguous(net, va, window):.4f}"
         print(f"{line} bits a byte, {wall / 60:.1f} min; at steps "
@@ -611,12 +637,13 @@ def learn(net, loss, opts, states):
     return tree_map(lambda t: t.detach() if isinstance(t, torch.Tensor) else t, states)
 
 
-def documents(net, va, w, T=1024, B=32, ttt=0.0):
+def documents(net, va, w=None, T=1024, B=32, ttt=0.0, slide=False):
     """Bits a byte on validation with each document read from a fresh state: from its BOS (token 1,
     or the byte 0) through the next document's BOS, its last target, carried across its own chunks
     of T. Carried across documents instead, the earlier documents' state costs every position of
     the next (successes.md, parameter golf). Documents go B at a time by length, a batch padded to a
-    multiple of 256 (four shapes to compile); ttt as in `contiguous`, a step a scored chunk."""
+    multiple of 256 (four shapes to compile); ttt as in `contiguous`, a step a scored chunk. slide: a
+    learner with no state to carry reads each chunk after the half chunk before it, scored once."""
     net.eval()
     edges = (va == (0 if va.dtype == torch.uint8 else 1)).nonzero()[:, 0].tolist() + [len(va) - 1]
     order = sorted(range(len(edges) - 1), key=lambda i: edges[i + 1] - edges[i])
@@ -630,18 +657,21 @@ def documents(net, va, w, T=1024, B=32, ttt=0.0):
         y = torch.full((len(docs), P), -1, dtype=torch.long, device=va.device)  # padding: no target
         for r, d in enumerate(docs):
             x[r, : len(d) - 1], y[r, : len(d) - 1] = d[:-1], d[1:]
-        states = [()] * len(net.layers)
-        for c in range(0, P, T):
+        states, step = (None, T // 2) if slide else ([()] * len(net.layers), T)
+        for c in range(0, max(P - T + step, 1), step):
+            yc = y[:, c : c + T]
+            if slide and c:  # its first half was the last chunk's second
+                yc = yc.clone()
+                yc[:, : T - step] = -1
             with torch.set_grad_enabled(bool(ttt)), amp():
                 o, states = net(x[:, c : c + T], states)
-                loss = F.cross_entropy(o.flatten(0, 1).float(), y[:, c : c + T].flatten(), ignore_index=-1,
-                                       reduction="sum")  # fmt: skip
+                loss = F.cross_entropy(o.flatten(0, 1).float(), yc.flatten(), ignore_index=-1, reduction="sum")
             tot += loss.detach()
             if ttt:
-                states = learn(net, loss / (y[:, c : c + T] >= 0).sum(), opts, states)
+                states = learn(net, loss / (yc >= 0).sum(), opts, states)
     if ttt:
         net.load_state_dict(kept)
-    return tot.item() / w[edges[0] + 1 :].sum().item() / math.log(2)
+    return tot.item() / (len(va) - 1 - edges[0] if w is None else w[edges[0] + 1 :].sum().item()) / math.log(2)
 
 
 def pack(net, cap):

@@ -105,7 +105,7 @@ Against the layer of the day, 1.801/1.636 unless a baseline is given:
   (1.736/1.529); eight of 1,024 x 16 1.738/1.523, sixteen of 1,024 x 8 1.745/1.527, eight of 2,048 x
   16 1.737/1.518. Values keep paying about 0.005 a doubling past twice. At 12.9M sixteen of 1,024 x
   16 (an outside review's) read 1.548/1.358 against 1.545/1.364 at 36.4 ms a step against 32.7, and
-  1.559/1.368 at equal time.
+  1.559/1.368 at equal time. On code they gain (successes.md).
 - **A trimmed mean across sixteen memories** in place of `agree` (the 4 largest and 4 smallest
   dropped a coordinate; a count sketch's read): 1.551/1.361 against 1.548/1.358 at 4.5 times the
   step. The memories' outputs are parts of a sum, not repeated estimates of one vector (mean pairwise

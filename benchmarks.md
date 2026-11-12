@@ -2,7 +2,7 @@
 
 Current numbers against other architectures, on the development machine (RTX 5080). Every model is
 at equal parameters and at its best measured learning rate on its own recipe (the Lobe 16 x 1,024
-bytes a step, the others 64 x 256), Muon, one seed unless a range is given. The models:
+bytes a step, the others 64 x 256 unless stated), Muon, one seed unless a range is given. The models:
 [architecture.md](architecture.md). Why the numbers are what they are: [successes.md](successes.md),
 [failures.md](failures.md).
 
@@ -27,6 +27,25 @@ carried through the validation set). 2,500 steps:
 
 The plain transformer reads 1.895 at 0.9M and Transformer-XL (cache 256) 1.981 / 1.929, both under
 AdamW.
+
+**Code** (`--data code`: Python sources, 174M bytes of training files), bits a byte over the 603
+validation files (10.6M bytes), each read whole from a fresh state; the conv transformer slides
+half its 1,024-byte window at a time and trains at 16 x 1,024, its better recipe here (64 x 256:
+1.118). Every model at its enwik8 rate, the conv transformer's two reading 1.013 and 1.017. 2,500
+steps:
+
+| size | Lobe | conv transformer | RWKV-7 | Gated DeltaNet |
+|---|---|---|---|---|
+| 0.9M | 0.887 | 1.013 | 1.160 | 1.268 |
+| 12.9M | 0.774 | 0.855 | | |
+
+By position in the file at 0.9M:
+
+| bytes into the file | 256-1k | 1k-4k | 4k-8k | 8k-16k | 16k-32k | 32k on |
+|---|---|---|---|---|---|---|
+| Lobe | 1.075 | 0.919 | 0.878 | 0.856 | 0.867 | 0.872 |
+| conv transformer | 1.123 | 1.011 | 0.998 | 0.989 | 1.003 | 1.016 |
+| RWKV-7 | 1.228 | 1.167 | 1.155 | 1.139 | 1.141 | 1.170 |
 
 **TinyStories**, 12.9M, bf16, equal time (about 8 minutes), the whole validation file in
 1,024-byte windows:

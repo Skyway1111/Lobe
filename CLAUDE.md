@@ -38,6 +38,7 @@ Upcoming experiments and changes: [to-do.md](to-do.md).
 ```
 python -m lobe.tasks text --data enwik8 lobe-predict+carry transformer
 python -m lobe.tasks text --data fineweb-sp1024 <learner> ...   # parameter golf: whole-set bits a byte, packed artifact
+python -m lobe.tasks text --data code <learner> ...             # Python sources: bits a byte, each validation file whole
 python -m lobe.tasks persist --data enwik8 lobe-predict+carry
 python -m lobe.tasks mnist lobe transformer
 python -m lobe.tasks maze lobe lstm transformer
@@ -49,7 +50,7 @@ Run from the repository root. Text and agent runs print their projected minutes 
 
 ## Data
 
-`data/` is untracked. Text: `enwik8` (Hutter Prize, unzipped), `shakespeare.txt` and TinyStories V2 (`tinystories/train.txt`, `valid.txt`, from huggingface.co/datasets/roneneldan/TinyStories). Parameter golf's FineWeb in `fineweb/`: its sp1024 shards `fineweb_{train,val}_*.bin` and `fineweb_1024_bpe.vocab` (huggingface.co/datasets/willdepueoai/parameter-golf, `datasets/`); `fineweb` decodes them to bytes once; `--data fineweb-sp<V>` builds an sp<V> vocabulary from those bytes on first use (`vocabulary`, needs `sentencepiece`). Images:
+`data/` is untracked. Text: `enwik8` (Hutter Prize, unzipped), `shakespeare.txt` and TinyStories V2 (`tinystories/train.txt`, `valid.txt`, from huggingface.co/datasets/roneneldan/TinyStories). Parameter golf's FineWeb in `fineweb/`: its sp1024 shards `fineweb_{train,val}_*.bin` and `fineweb_1024_bpe.vocab` (huggingface.co/datasets/willdepueoai/parameter-golf, `datasets/`); `fineweb` decodes them to bytes once; `--data fineweb-sp<V>` builds an sp<V> vocabulary from those bytes on first use (`vocabulary`, needs `sentencepiece`). `code/` is built on first use from this interpreter's Python sources (its standard library and the installed packages in `tasks.PACKAGES`). Images:
 MNIST's four `*-idx*-ubyte.gz` files. Text runs save `<data>-<learner>.pt` checkpoints there,
 which `persist`, `write` and `serve` load; `data/research-nov7/` and `data/research-constraints/` hold earlier raw runs.
 

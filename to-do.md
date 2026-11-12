@@ -14,6 +14,10 @@ Upcoming experiments and changes. A result moves to [successes.md](successes.md)
 3. **Sparse Delta Memory on the sparse kernel** (decay on the written slots added to `sparse_delta`):
    its dense solve costs 383 ms a step at 0.9M and cannot run at 12.9M.
 
+4. **The code row filled in.** RWKV-7 at 12.9M (9.5 minutes of training at 229 ms a step); each
+   model's rate tuned on code rather than carried over from enwik8; sixteen memories and four times
+   the addresses at equal time; the row at 8k-byte training windows.
+
 ## Stages not finished
 
 - **Bits** (not started). Signed bits in, one a step, through an affine map: no vocabulary table, no

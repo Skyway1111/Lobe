@@ -200,6 +200,22 @@ the useful change and the disturbance together: only the code moves their ratio.
 
 ## Other text
 
+- **Code: the lead is largest where state is the task** (`--data code`, each validation file read
+  whole; an outside review's row). At 0.9M the Lobe reads 0.887 against the conv transformer's 1.013,
+  RWKV-7's 1.160 and Gated DeltaNet's 1.268; at 12.9M 0.774 against 0.855. The lead over the
+  transformer grows through a file, 0.05 at 256-1k bytes and 0.13-0.14 past 8k: the transformer is
+  flat from 1k on, the Lobe falls to 8k-16k. It is the memories binding a file's names. Emptied
+  every 1,024 bytes they cost 0.156, the latch 0.012. Identifiers last seen 512 to 16k bytes back are
+  16.5% of bytes and hold 60% of the lead (last seen 1k-4k back: 1.09 bits a byte against 1.67). The
+  Lobe leads on every one of the 288 files of 8k or more, median 0.112. Carried state alone does not
+  give it: RWKV-7 and Gated DeltaNet trail the windowed transformer.
+- **On code the memory's horizon is its capacity.** A recurring name's bytes read 0.60, 0.85, 1.09,
+  1.46 and 1.77 when last seen within 512, 1k, 4k and 16k bytes and beyond (a new name: 1.83). Four
+  times the addresses (`f4096+pk64`, 1% more parameters) read 0.864 from 0.887, the gain on names
+  last seen 1k-16k back (0.10-0.11 a byte) and growing through the file (0.031 past 32k); the same
+  rows split at serving time without training (`grown`) give 0.874. At 12.9M sixteen memories read
+  0.753 from 0.774. On enwik8 both are flat or lose at equal time: addresses pay where a document
+  reuses its own names.
 - **TinyStories** (12.9M, equal time): the Lobe 0.588 (0.554 carried) against the conv transformer's
   0.609. The lead is the memories': without them the Lobe reads 0.612. Their worth grows with
   context (trained without them costs 0.003 in a window's first 16 bytes and 0.031 at 512-1,024),

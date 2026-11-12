@@ -90,6 +90,10 @@ A learner is named by its flags (`tasks.FLAGS`). The text candidate, four layers
 | 0.9M | 128 | as above | 1.2e-2 | 16 x 1,024 |
 | 12.9M | 512 | `n2264` | 6e-3 on enwik8, 3e-3 on TinyStories | 16 x 1,024, bf16 (`--amp`) |
 
+Addresses are a budget set by how far back a document reuses what it said: 1,024 a memory on
+enwik8, where more is flat; four times that (`f4096+pk64`) on code, or the trained rows split at
+serving time (`grown`).
+
 Other domains run the same layer at d 64 with the parallel block: MNIST as 49 patches through 4
 layers, memories in every layer (best with four product-keyed memories of 256 x 8); agents through 2
 layers with the sparse rectified slow code, one step a call on the carried state. The structure
@@ -109,7 +113,8 @@ over F_3, F_5 and F_7), `+breg16` (Boolean registers), `+chain2b` (the output an
 - **A step** is fresh random windows with no state carried between steps (`--chunks 1`), replayed as
   one CUDA graph (`Graphed`). Runs repeat to the bit.
 - **Evaluation**: reset (independent 256-byte windows), carried (`contiguous`: the state kept
-  through the validation set) or each document from a fresh state (`documents`); `ttt` trains the
+  through the validation set) or each document from a fresh state (`documents`; a learner with no
+  state slides half a window at a time); `ttt` trains the
   weights a step on each chunk once it is scored. `pack` rounds a model into a byte budget.
 - **Serving**: a byte a call on the carried state, the step one captured graph (`Actor`, `tell`,
   `serve`); `--cpu` without a GPU.
@@ -120,7 +125,7 @@ over F_3, F_5 and F_7), `+breg16` (Boolean registers), `+chain2b` (the output an
 |---|---|
 | `lobe/layer.py` | The Lobe layer and its options (`agree`, `seq` with its fused add and LayerNorm `mixed`, `st`, `split` for serving-time growth, `aregs` through `Affine`, `groups`: G independent layers as one, their weights stacked); `Net`, options given a layer each as lists; the output chain (`Chain`); the comparators on the same residual interface: transformer (`c4`: with the Lobe's convolution), Transformer-XL (`xl256`), Gated DeltaNet (`gdn`), RWKV-7 (`rwkv7`) and Sparse Delta Memory (`sdm`) on the chunked solver `dplr`, LSTM |
 | `lobe/kernels.py` | The GPU kernels: top k, the product-keyed code, the squared rectifier, the fused bf16 slow compartment (`squared`), event-based use counts, the chunked sparse delta rule (in place, int8 rows too, deterministic), the linear scan, the quaternion prefix product, the cross-entropy. Each falls back to plain torch off the GPU or in float64 |
-| `lobe/tasks.py` | Flags; Muon and AdamW; the text, persistence, image and agent runs; graphed steps (`Graphed`, `GraphedCarry`) and captured recurrent steps (`Actor`); FineWeb as bytes or SentencePiece tokens (`fineweb`, `vocabulary`), scoring (`per_byte`, `documents`, `contiguous`, `score`) and packing (`pack`); checkpoints named by a run's arguments; stories (`tell`, `write`, `serve` with `lobe/story.html`) |
+| `lobe/tasks.py` | Flags; Muon and AdamW; the text, persistence, image and agent runs; graphed steps (`Graphed`, `GraphedCarry`) and captured recurrent steps (`Actor`); FineWeb as bytes or SentencePiece tokens (`fineweb`, `vocabulary`) and Python sources (`code`), scoring (`per_byte`, `documents`, `contiguous`, `score`) and packing (`pack`); checkpoints named by a run's arguments; stories (`tell`, `write`, `serve` with `lobe/story.html`) |
 | `lobe/structure.py` | The structure tests: combine, rename, recall, increment, tracking |
 
 `layer.py` imports `kernels.py`; `tasks.py` and `structure.py` import `layer.py`. Data and
