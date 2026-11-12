@@ -213,9 +213,10 @@ the useful change and the disturbance together: only the code moves their ratio.
   1.46 and 1.77 when last seen within 512, 1k, 4k and 16k bytes and beyond (a new name: 1.83). Four
   times the addresses (`f4096+pk64`, 1% more parameters) read 0.864 from 0.887, the gain on names
   last seen 1k-16k back (0.10-0.11 a byte) and growing through the file (0.031 past 32k); the same
-  rows split at serving time without training (`grown`) give 0.874. At 12.9M sixteen memories read
-  0.753 from 0.774. On enwik8 both are flat or lose at equal time: addresses pay where a document
-  reuses its own names.
+  rows split at serving time without training (`grown`) give 0.874. At 12.9M, where the memories
+  emptied cost 0.130, the latch 0.016, and names 512 to 16k back hold 72% of the lead (within 512 the
+  transformer ties), four times the addresses read 0.755 and sixteen memories 0.753 from 0.774. On
+  enwik8 both are flat or lose at equal time: addresses pay where a document reuses its own names.
 - **TinyStories** (12.9M, equal time): the Lobe 0.588 (0.554 carried) against the conv transformer's
   0.609. The lead is the memories': without them the Lobe reads 0.612. Their worth grows with
   context (trained without them costs 0.003 in a window's first 16 bytes and 0.031 at 512-1,024),

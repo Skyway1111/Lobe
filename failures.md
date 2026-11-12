@@ -162,7 +162,11 @@ Against the layer of the day, 1.801/1.636 unless a baseline is given:
   revisit's innovation is still 0.78 and 0.89 of a first visit's size, so later writes are not
   refinements of a settled value, and layer 2's correlation turns to -0.21 past ten visits at the
   rate it learned (0.60). The carried cost at slow forgetting is counts that outgrow training's
-  1,024 bytes.
+  1,024 bytes. On the structure tests (lambda 1, 3 seeds, against lambda 0 through the same code)
+  it costs: rename's two hops 0.605-0.615 against 0.616-0.627, recall at 256 / 512 pairs 0.83-0.84 /
+  0.48-0.49 against 0.90-0.92 / 0.55-0.57. Hypothesis: those learners' write vector already divides
+  by the use counts, so the gain shrinks a reused address's write twice, below the exact write
+  recall needs; the check is the gain with the counts' write vector off.
 - **A write rate apart from the erase rate** (`wgate`): 0.005 carried better on the earlier layer,
   nothing once values are 16 wide. One ratio a step saturates near its bound and is a gain W_m
   absorbs; the earlier gain was which channels a step writes.
@@ -328,7 +332,14 @@ Fewer bytes to a quality:
   settles near 0.007 with the share at 0.26-0.31 and reads 1.732/1.535 at 10,000 steps against the
   cosine's 1.621/1.432 (1.609 against 1.518 carried at 2,500). The loop holds the share up, where
   the cosine anneals into the noise and collects its gain there. The statistic costs a second
-  backward (14.6 ms a step against 7.1).
+  backward (14.6 ms a step against 7.1). As a warning of divergence it adds nothing to the gradient
+  norm (at rate 0.048 the share falls from 0.35 to 0.07 in the same 50 steps in which the norm
+  triples), and by part it misleads: the latch's share stays at 0.55 while every other part's falls
+  to 0.01, yet with the latch's updates quartered the run diverges outright (4.350/4.347) and with
+  the slow code's quartered it is stable.
+- **Four times the rate for everything but the slow code** (rate 0.048, W_e's and the slow maps'
+  updates quartered): 1.722/1.526 against 1.713/1.519 at 0.012. The slow code's rate sets the edge
+  of stability (0.048 on every part: 2.073/1.957), and the other parts gain nothing from more.
 
 Fewer multiply-adds a byte:
 
@@ -347,6 +358,27 @@ Fewer multiply-adds a byte:
   them 1.551/1.373 at equal time against 1.552/1.372, a tie; the candidate's order with its one
   clockable layer clocked 1.546/1.364 against 1.545/1.364. No order leads the flat stack. The loss
   is the earlier clock's: 0.026 at a word's first byte, 0.047-0.057 past its fifth letter.
+
+## After training
+
+- **A compartment that learns after training with no backward pass** (a gated linear network's
+  form: on the frozen model each byte's logits become z' = z + sum_i v_i B_i over the 64 active
+  units i of the eight memories' codes, B a 256-wide row a unit, moved by the convex loss's gradient
+  of the byte just scored). On 1M carried validation bytes against score-first test-time training
+  by backprop:
+
+  | model | compartment | test-time training |
+  |---|---|---|
+  | 0.9M, 2,500 steps (1.5180) | -0.0068 | -0.0055 |
+  | 0.9M, 10,000 steps (1.4322) | -0.0053 | -0.0062 |
+  | 12.9M, 10,000 steps (1.2528) | -0.0028 | -0.0076 |
+
+  It matches backprop on the small model and fades with steps and size, where backprop's gain
+  grows, at 2.1M values of state a stream. The gain is even across a stream's quarters, so it holds
+  recent context, not the stream; keyed by layer 2's codes alone it keeps most of it at 0.9M
+  (-0.0046 against -0.0053 at one rate), by layer 3's or by one memory's it gains nothing or costs
+  bits; a learned gain on the logits is worth 0.0014 alone. Hypothesis: it is a second fast memory with logits for values, and holds what the
+  model's own memories hold better as they grow; the check is its gain with their reads zeroed.
 
 ## Structure
 

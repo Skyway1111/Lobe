@@ -34,9 +34,10 @@ Upcoming experiments and changes. A result moves to [successes.md](successes.md)
   a set of entity tokens.
 - **Exact computation**: mod 35 on the three primes' bank (each residue as an auxiliary target); a
   multiplier of composite order (Z_9 inside F_19's); nesting.
-- **Teachers in place of backprop after training** (not started): the slow compartment keeps
-  learning online from a local error. The identity path, measured as a trainer from scratch, is its
-  candidate error.
+- **Teachers in place of backprop after training**: the slow compartment keeps learning online from
+  a local error. The identity path, measured as a trainer from scratch, is its candidate error. A
+  logit-domain compartment keyed by the memories' codes is measured (failures.md): it matches
+  test-time training at 0.9M and gives a third of it at 12.9M.
 
 ## Open problems
 
@@ -68,8 +69,8 @@ Upcoming experiments and changes. A result moves to [successes.md](successes.md)
 ## Untried
 
 - Parameter golf: fp8 products (this card runs them at 195-219 TFLOPS against bf16's 90-106),
-  a vocabulary past 8,192, stabilizing past rate 6e-3 (which parameter starts the divergence is
-  unmeasured), quantization-aware training, a larger model in longer runs.
+  a vocabulary past 8,192, stabilizing past rate 6e-3 (at 0.9M on enwik8 the slow code's rate sets
+  the edge; there it is unmeasured), quantization-aware training, a larger model in longer runs.
 - The slow code's covariance-preconditioned update at scale: only a budgeted approximation
   (diagonal, bounded blocks) fits, and it stays only by beating Adam on the same memory.
 - A teacher's distributions stored once for a fixed set of windows, which would make distillation
@@ -93,3 +94,5 @@ Each settles a hypothesis stated in failures.md or successes.md:
 - sp8192 at 920-token windows (is its gain the bytes a window spans?).
 - Parameter golf carried over 4 chunks at 4 times the streams.
 - Loss by distance in a long carried stream, for 1,024- and 2,048-token training windows.
+- The first-write gain on rename and recall with the counts' write vector off.
+- The backward-free compartment's gain with the model's own memory reads zeroed.
