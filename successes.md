@@ -226,6 +226,18 @@ the useful change and the disturbance together: only the code moves their ratio.
 - **Learning after training.** A validation passage read again after 1,024 bytes of other passages
   reads 1.570 against 1.724 the first time, no gradient. Learning after training has to be trained:
   a model trained with its memory reset degrades when read with it carried.
+- **What test-time training learns is the text it reads, kept.** Score-first steps on the 10,000-step
+  models, carried, 16 streams, each part at its best of four rates. On the validation megabyte they
+  gain 0.0067 at 0.9M and 0.0078 at 12.9M, by quarter of a stream 0.0034, 0.0071, 0.0090 and 0.0105
+  (12.9M); on the 8M bytes after it 0.0122 and 0.0149, 0.018-0.021 in the last quarter. Weights
+  frozen halfway keep 0.011-0.0125 over the 250k bytes that follow (0.0139 in the eighth before),
+  where the fast memory is a window of 1-2k bytes; the same steps on training text gain nothing
+  (+0.0011), so it is knowledge of the text read, not more training. It is one thing reachable
+  through many parts, and it sits below the top: on the megabyte at 12.9M the latch's maps alone
+  (16% of the values) gain 0.0069, layers 0-1 alone 0.0068, the slow output maps 0.0060, the
+  embedding 0.0031, while parts that need no backward below the top layer gain a third (the top slow
+  output map 0.0022 at both sizes, the head 0.0013, the whole top layer 0.0037). With the memories'
+  maps frozen it gains as much (0.0077); they alone gain 0.0011.
 - **Parameter golf** (FineWeb, 16 MB artifact, 10 minutes on the 5080; benchmarks.md), each step of
   the climb from 1.4201 on bytes to 1.3091:
   - *Tokens, not bytes.* Per byte read the inputs learn alike (sp4096 at 81.6M bytes 1.592, sp1024 at

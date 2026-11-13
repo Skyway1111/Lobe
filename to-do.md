@@ -42,7 +42,9 @@ Upcoming experiments and changes. A result moves to [successes.md](successes.md)
 - **Teachers in place of backprop after training**: the slow compartment keeps learning online from
   a local error. The identity path, measured as a trainer from scratch, is its candidate error. A
   logit-domain compartment keyed by the memories' codes is measured (failures.md): it matches
-  test-time training at 0.9M and gives a third of it at 12.9M.
+  test-time training at 0.9M and gives a third of it at 12.9M. Two thirds of test-time training's
+  gain needs a backward below the top layer (successes.md), so a local error has to reach the latch
+  and layers 0-1 to match it.
 
 ## Open problems
 
