@@ -548,7 +548,7 @@ def table(test, rows):
 
 def own_cache(slots):
     """Each worker its own Triton cache: on Windows two processes publishing one kernel collide."""
-    os.environ["TRITON_CACHE_DIR"] = str(Path.home() / ".triton" / f"cache-worker{slots.get()}")
+    os.environ["TRITON_CACHE_DIR"] = str(Path(os.getenv("TRITON_HOME", Path.home())) / ".triton" / f"cache-worker{slots.get()}")
 
 
 if __name__ == "__main__":
