@@ -1,9 +1,10 @@
 # Lobe
-One learning unit from raw bits: a transformer replacement built from the fly's mushroom body and central complex
-that is generic (can serve a text generator, an image classifier and a game agent, etc) measured against a transformer
-at matched size and training time.
+One learning unit from raw bits that learns with no backward pass: built from the fly's mushroom body and central
+complex, whose synapses learn from local signals, by one rule in training, in context and after training; generic (can
+serve a text generator, an image classifier and a game agent, etc); measured against backprop, the same layer and a
+transformer trained by it, at matched size and training time.
 
-How the layer works now, the bar and the code: [architecture.md](architecture.md).
+How the layer works and learns now, the rule, the bar and the code: [architecture.md](architecture.md).
 Its numbers against other architectures: [benchmarks.md](benchmarks.md).
 What was tried and kept, and why: [successes.md](successes.md).
 What was tried and not kept, and why: [failures.md](failures.md).
@@ -29,6 +30,10 @@ Upcoming experiments and changes: [to-do.md](to-do.md).
 - All runs should have streaming/unbuffered output
 
 ## Design rules
+- Learning takes no backward pass (architecture.md, The rule): every update comes from the forward pass, the
+  readout's error carried by the stream's identity and at most one nonlinear step into each part. Backprop runs only
+  as the reference and as the probe (`rules.probe`), never as a learner. A part no error reaches learns by a local
+  rule of its own or stays fixed, and architecture.md says which.
 - Any solution or additions can NOT degenerate into being a 'lookup table', this approach does NOT scale to large volumes of information.
 - All designs must be generic enough to be used in any of the contexts mentioned above in # Lobe.
 - Designs must be built around functionality and practicality, if your design improves performance for 2x the cost of serving/training that is NOT a successful design.
@@ -37,9 +42,11 @@ Upcoming experiments and changes: [to-do.md](to-do.md).
 
 ```
 python -m lobe.tasks text --data enwik8 lobe-predict+carry transformer
+python -m lobe.tasks text --data enwik8 <learner> <learner>+identity <learner>+layerwise   # no backward pass (rules.py)
 python -m lobe.tasks text --data fineweb-sp1024 <learner> ...   # parameter golf: whole-set bits a byte, packed artifact
 python -m lobe.tasks text --data code <learner> ...             # Python sources: bits a byte, each validation file whole
 python -m lobe.tasks persist --data enwik8 lobe-predict+carry
+python -m lobe.tasks score --data enwik8 <learner>+identity <its run's arguments> --ttt 0 1e-4   # learning after training, same rule
 python -m lobe.tasks mnist lobe transformer
 python -m lobe.tasks maze lobe lstm transformer
 python -m lobe.tasks serve --data tinystories <learner> <its run's arguments>   # the story page; write: the terminal

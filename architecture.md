@@ -1,26 +1,72 @@
 # Architecture
 
-How the Lobe works now. Its numbers against other architectures: [benchmarks.md](benchmarks.md).
-Why each part is here: [successes.md](successes.md). What was tried instead:
-[failures.md](failures.md). What is next: [to-do.md](to-do.md).
+How the Lobe works and learns now. Its numbers against other architectures:
+[benchmarks.md](benchmarks.md). Why each part is here: [successes.md](successes.md). What was tried
+instead: [failures.md](failures.md). What is next: [to-do.md](to-do.md).
 
 ## The bar
 
-One learning unit built from the fly's circuits that reads raw bits; serves a text generator, an
-image classifier and a reinforcement-learned game agent; scales; generalizes by structure rather
-than by lookup; keeps learning after training; and reaches a given quality in less training time
-than a transformer at every size of a declared range (0.1M, 1M, 10M and one 100M run). Baselines are
-tuned independently at an equal trial count: a byte-level transformer given the Lobe's convolution
-(`transformer-c4`), the immediate control, and Gated DeltaNet and RWKV-7, the nearest relatives.
-Time to quality, bytes to quality and peak memory are reported separately. The claim fails if the
-transformer reaches a target first at any size.
+One learning unit built from the fly's circuits that reads raw bits and learns with no backward
+pass, by one rule in training, in context and after training; serves a text generator, an image
+classifier and a reinforcement-learned game agent; scales; and generalizes by structure rather than
+by lookup. Two measures at every size of a declared range (0.1M, 1M, 10M): what the rule costs
+against the same Lobe trained by backprop, at equal steps and at equal time; and whether the Lobe
+with no backward pass reaches a quality in less training time than a byte-level transformer given
+the Lobe's convolution (`transformer-c4`) trained by backprop. The claim fails if that transformer
+reaches a target first at any size. Time to quality, bytes to quality and peak memory are reported
+separately.
+
+## The rule
+
+What counts as no backward pass (Noise's rule, github.com/qlabs-eng/noise):
+
+- No autograd and no backward pass through the network. The error is the readout's: the loss's
+  gradient at the top of the residual stream through the final norm and head, which a forward probe
+  of the readout measures as well.
+- From the stream an error crosses any linear map (the stream's identity, a weight's transpose, a
+  linear recurrence run back over its chunk) and at most one nonlinear part (a rectifier, a gate, a
+  norm); one that has crossed one crosses no other, so credit never chains back block by block.
+- A part no error reaches learns by a local rule of its own or stays as initialized, listed below.
+- A rule is priced in steps: its step against backprop's on the same model, and its quality at
+  equal time.
+
+Two rules (`lobe/rules.py`) differ in the error a block's output gets: `identity`, the top readout's
+(Noise's identity path); `layerwise`, the readout's at the block's own depth (the final norm and head
+on that depth's stream). Backprop runs only as the reference and as the probe: on the batch just
+learned, the cosine of each block's error and of each part's update with the true gradient.
+
+## How each part learns
+
+Given e, the error at a block's output:
+
+| part | its gradient | nonlinear steps from e |
+|---|---|---|
+| slow output map W_s | e against the code | 0 |
+| slow input map W_e | e through W_s and the squared rectifier | 1 |
+| LN2's gain and bias | W_e's credit at the code's input | 1 |
+| memory and latch read maps W_m, W_l | e against the gated read | 0 |
+| read gates W_o, the agreement's w | e against the read, through the sigmoid | 1 |
+| memory values W_uf (F's own value map, `fdv`) | F = W_uf X, X the same memory written with x from zero: the read's credit against X's read, from a forward pass | 0 |
+| latch values W_u | e through W_l and the scan's transpose | 0 |
+| latch gates W_g | the scan's transpose, then the gate | 1 |
+| convolution, LN's gain and bias | what x's readers sent back through their maps | 1 |
+| embedding | the error at the bottom of the stream | 0 |
+| final norm and head | the readout's own gradient | the readout |
+| fast keys W_f, write rates W_b | fixed: behind top k, behind the memory's transitions | |
+
+The paths a rule drops: everything above a block (the upper layers' per-token Jacobian, what
+`identity` loses: failures.md, Without a backward pass); the memories' and latch's outputs into the
+slow code (LN2 then the rectifier, two steps); the memory values' share of the convolution's and
+LN's credit; and writes before the chunk (a carried F's old rows give W_uf nothing, the scan's
+transpose stops at the chunk's start). In context the memories need no rule: the delta rule writes F
+in closed form.
 
 ## The layer
 
 The fly has two learning systems. The mushroom body binds what it senses to outcomes: a sparse
 Kenyon-cell code addresses output synapses that dopamine writes in one shot. The central complex
 computes: heading is a bump's phase on a ring that angular velocity rotates. A Lobe layer is both,
-around two learned codes. On the residual stream h (B, T, d), with x = LN(h) plus a causal width-4
+around two codes. On the residual stream h (B, T, d), with x = LN(h) plus a causal width-4
 depthwise convolution:
 
     f_t = normalize(top-8(product key of W_f x_t))  fast code: 1,024 addresses, 8 active, a memory
@@ -30,7 +76,7 @@ depthwise convolution:
     l_t = (1 - g_t) l_{t-1} + g_t u_t               the latch, g_t = sigmoid(W_g x_t), a gate a value
     m_t = W_m (o_t agree(r_t)) + W_l (o'_t l_t),    (o_t, o'_t) = sigmoid(W_o x_t)
     x'_t = LN'(h_t + m_t) + (x_t - LN(h_t))         the slow code reads what the layer retrieved
-    s_t = W_s relu(W_e x'_t)^2                      slow compartment, learned by backprop
+    s_t = W_s relu(W_e x'_t)^2                      slow compartment, learned across the stream
     h <- h + m_t + s_t
 
 - **Fast memories** (the mushroom body's compartments). A delta-rule write at beta 1 makes the read
@@ -83,6 +129,7 @@ A learner is named by its flags (`tasks.FLAGS`). The text candidate, four layers
 | `latch`, `agree`, `seq` | the latch, the read gate across memories, the sequential block |
 | `r0+uniform+b16` | no rings, no use counts, 16-bit selection |
 | `carry` | also evaluated with its state carried |
+| `identity`, `layerwise` | learned with no backward pass by that rule; without either, by backprop |
 
 | size | d | changes | rate | step |
 |---|---|---|---|---|
@@ -111,11 +158,14 @@ over F_3, F_5 and F_7), `+breg16` (Boolean registers), `+chain2b` (the output an
   steps of warmup then a cosine (or `--decay linear`). `+lookahead` averages five fast steps with
   their starting weights and permits rate 0.048.
 - **A step** is fresh random windows with no state carried between steps (`--chunks 1`), replayed as
-  one CUDA graph (`Graphed`). Runs repeat to the bit.
+  one CUDA graph (`Graphed`): backprop's forward and backward, or a rule's forward and credit
+  (`rules.step`), the same optimizers stepping either's gradients. Runs repeat to the bit. A rule's
+  run prints the probe at each evaluation.
 - **Evaluation**: reset (independent 256-byte windows), carried (`contiguous`: the state kept
   through the validation set) or each document from a fresh state (`documents`; a learner with no
   state slides half a window at a time); `ttt` trains the
-  weights a step on each chunk once it is scored. `pack` rounds a model into a byte budget.
+  weights a step on each chunk once it is scored, by the learner's own rule (backprop's backward, or
+  a rule's credit from the forward that scored it). `pack` rounds a model into a byte budget.
 - **Serving**: a byte a call on the carried state, the step one captured graph (`Actor`, `tell`,
   `serve`); `--cpu` without a GPU.
 
@@ -125,10 +175,11 @@ over F_3, F_5 and F_7), `+breg16` (Boolean registers), `+chain2b` (the output an
 |---|---|
 | `lobe/layer.py` | The Lobe layer and its options (`agree`, `seq` with its fused add and LayerNorm `mixed`, `st`, `split` for serving-time growth, `aregs` through `Affine`, `groups`: G independent layers as one, their weights stacked); `Net`, options given a layer each as lists; the output chain (`Chain`); the comparators on the same residual interface: transformer (`c4`: with the Lobe's convolution), Transformer-XL (`xl256`), Gated DeltaNet (`gdn`), RWKV-7 (`rwkv7`) and Sparse Delta Memory (`sdm`) on the chunked solver `dplr`, LSTM |
 | `lobe/kernels.py` | The GPU kernels: top k, the product-keyed code, the squared rectifier, the fused bf16 slow compartment (`squared`), event-based use counts, the chunked sparse delta rule (in place, int8 rows too, deterministic), the linear scan, the quaternion prefix product, the cross-entropy. Each falls back to plain torch off the GPU or in float64 |
-| `lobe/tasks.py` | Flags; Muon and AdamW; the text, persistence, image and agent runs; graphed steps (`Graphed`, `GraphedCarry`) and captured recurrent steps (`Actor`); FineWeb as bytes or SentencePiece tokens (`fineweb`, `vocabulary`) and Python sources (`code`), scoring (`per_byte`, `documents`, `contiguous`, `score`) and packing (`pack`); checkpoints named by a run's arguments; stories (`tell`, `write`, `serve` with `lobe/story.html`) |
+| `lobe/rules.py` | Learning with no backward pass: `fix` (the parts left as initialized), `credit` (one traced forward to every learned gradient: the readout, each Lobe layer's parts, the embedding), `step`, `probe` (the rule against autograd's gradient) |
+| `lobe/tasks.py` | Flags (`identity`, `layerwise`: the rules); Muon and AdamW; the text, persistence, image and agent runs; graphed steps (`Graphed`, `GraphedCarry`) and captured recurrent steps (`Actor`); FineWeb as bytes or SentencePiece tokens (`fineweb`, `vocabulary`) and Python sources (`code`), scoring (`per_byte`, `documents`, `contiguous`, `score`) and packing (`pack`); checkpoints named by a run's arguments; stories (`tell`, `write`, `serve` with `lobe/story.html`) |
 | `lobe/structure.py` | The structure tests: combine, rename, recall, increment, tracking (`parity`, `mod5`, `s3`, `mod7`), nesting (`nest`) |
 
-`layer.py` imports `kernels.py`; `tasks.py` and `structure.py` import `layer.py`. Data and
+`layer.py` imports `kernels.py`; `rules.py` and `structure.py` import `layer.py`, `tasks.py` both. Data and
 checkpoints are in `data/` (CLAUDE.md).
 
 ## Relatives
@@ -143,6 +194,22 @@ memory. Memory layers and PEER retrieve from millions of product-key slots learn
 here is closed-form. Linear recurrences with only positive eigenvalues cannot count parity (Grazzi
 2024); the rings and registers rotate. The latch is a diagonal gated recurrence, the family of
 Mamba, GLA and HGRN.
+
+Learning with no backward pass. Noise (Gülbahar 2026) is a speedrun of forward-only learners on a
+fixed transformer: its records carry the readout's error down the identity path and correct it at a
+few blocks by forward replays along full frames (the upper layers' Jacobian, measured), and on loss
+they beat backprop at many times its compute. Dust estimates each layer's output error from
+per-token loss changes under jitter. Direct feedback alignment (Nøkland 2016) sends the output error
+to every layer through fixed random maps; the identity path is its residual case, the map the
+identity. e-prop (Bellec 2020) carries eligibility traces through a recurrence; the latch's scan
+transpose is the exact form for a diagonal one. Equilibrium propagation (Scellier and Bengio 2017;
+Cadence) contrasts a free and a nudged settling of a recurrent energy network. Local losses (Nøkland
+and Eidnes 2019) and gated linear networks (Veness 2019) give each layer or unit its own prediction
+of the target: `layerwise`, and the logit compartment of failures.md. Energies fitted by counts and
+searched (Hoover, Blayney and Whittington 2026) learn with no optimizer. Weight updates during a
+rollout, refined offline (Müller 2026), are the rule run after training. In the fly the Kenyon
+cells' inputs are near random (Caron 2013) and learning sits at their output synapses, gated by
+dopamine: the fixed keys and learned read maps here.
 
 ## Sources
 
@@ -163,4 +230,11 @@ OWM, Nat. Mach. Intell. 1:364. Mahoney, enwik8, mattmahoney.net/dc/textdata. Cab
 Sparse Delta Memory, arXiv:2607.07386. Siems et al. 2025, DeltaProduct, arXiv:2502.10297. Lufkin
 et al. 2026, hierarchical sparse attention, arXiv:2610.42112. So et al. 2021, Primer,
 arXiv:2109.08668. Zhang et al. 2019, Lookahead, arXiv:1907.08610. Jordan et al. 2024, Muon,
-github.com/KellerJordan/Muon. Gülbahar et al. 2026, Noise, github.com/qlabs-eng/noise.
+github.com/KellerJordan/Muon. Gülbahar et al. 2026, Noise, github.com/qlabs-eng/noise. qlabs, Dust,
+qlabs.sh/research/dust. Caron et al. 2013, Nature 497:113. Nøkland 2016, arXiv:1609.01596.
+Bellec et al. 2020, e-prop, Nat. Commun. 11:3625. Scellier and Bengio 2017, equilibrium
+propagation, arXiv:1602.05179. Mueller 2026, Cadence, github.com/muellerberndt/cadence. Nøkland and
+Eidnes 2019, local error signals, arXiv:1901.06656. Veness et al. 2019, gated linear networks,
+arXiv:1910.01526. Hoover, Blayney and Whittington 2026, arXiv:2611.17309 (catid,
+github.com/catid/hopfield). Müller 2026, snimu.github.io/2026/11/01/continual-learning-architecture.html
+and continual-learning-online-and-offline.html.

@@ -82,16 +82,17 @@ def dense(idx, v, N):
 
 
 @torch.compile(dynamic=False)
-def agree(R, Wm, w, H: int):
+def agree(R, Wm, w, H: int, with_cos: bool = False):
     """Each of H memories' reads times 2 sigmoid(w0 cos + w1), cos between its output W_h r_h and
     the others' summed, from one product with Q = W^T W and its diagonal blocks: cross_h = r_h .
-    (Q r)_h = o_h . y, own_h = |o_h|^2."""
+    (Q r)_h = o_h . y, own_h = |o_h|^2. with_cos: also cos (B, T, H)."""
     Q = Wm.T @ Wm
     Qd = Q * torch.block_diag(*Q.new_ones(H, Q.shape[0] // H, Q.shape[0] // H))
     cross, own = (R.repeat(1, 1, 2) * (R @ torch.cat([Q, Qd], 1))).unflatten(-1, (2, H, -1)).sum(-1).unbind(-2)
     rest = cross.sum(-1, keepdim=True) - 2 * cross + own  # |sum of the others|^2
     cos = (cross - own) / ((own * rest).clamp_min(1e-12).sqrt())
-    return (R.unflatten(-1, (H, -1)) * (2 * torch.sigmoid(w[0] * cos + w[1]))[..., None]).flatten(-2)
+    out = (R.unflatten(-1, (H, -1)) * (2 * torch.sigmoid(w[0] * cos + w[1]))[..., None]).flatten(-2)
+    return (out, cos) if with_cos else out
 
 
 @torch.compile(dynamic=False)
@@ -176,6 +177,7 @@ class Convs(nn.Module):
 
 class Lobe(nn.Module):
     grown = 0  # splits of every fast unit so far (`split`): a serving-time setting
+    trace = None  # a dict: the next forward records what rules.py's credit reads
     """architecture.md, The layer. N, k: the code. fast_N, fast_k: the compartments' own code;
     without them the compartments share the slow code. dv: the width of the values the
     compartments store (F is dv x N). conv: the causal convolution's width, 0 for none. beta_max 2
@@ -366,6 +368,14 @@ class Lobe(nn.Module):
             R, Fm = chunked(key, khat, read, uw, beta, None if F0 is None else F0.transpose(1, 2),
                             self.chunk, st is not None, shifted=mode == "predict")  # fmt: skip
             Fm = None if Fm is None else Fm.transpose(1, 2)
+        if self.trace is not None:
+
+            def reread(v):  # the same memory written with values v from zero (rules.py: the values' credit)
+                if gpu:
+                    return sparse_delta(ki, kv, ri, rv, v, beta, v.new_zeros(B, N, v.shape[-1]), shift, kh, keep=False)[0]
+                return chunked(key, khat, read, v, beta, None, self.chunk, False, shifted=mode == "predict")[0]
+
+            self.trace["reread"] = reread
         if self.state_bits == 8 and st is not None and not int8:
             Fm = int8_rows(Fm)
         new = None if st is None else (Fm, n0, (fi[:, -1:].clone(), fv[:, -1:].clone()))  # views break compile
@@ -400,6 +410,8 @@ class Lobe(nn.Module):
         xin = torch.cat([x0.new_zeros(B, lag, d) if tail is None else tail, x0], 1)
         cv = None if self.conv is None else causal(xin, self.conv.weight, self.conv.bias)
         x = lowp(x0 if cv is None else x0 + cv)
+        if self.trace is not None:
+            self.trace.update(h=h, xin=xin, x=x)
         fast_raw = self.W_f is not None or not self.hash  # the slow code stands alone
         if self.seq:  # the slow code runs last, on what this layer's other parts wrote
             out, ci = 0.0, None
@@ -430,12 +442,17 @@ class Lobe(nn.Module):
         for i, mode in enumerate(self.modes):
             R, u, nw = self.compartment(mode, f, q, Nf, x, None if state is None else (state[i] if state else ()),
                                         soft)  # fmt: skip
+            if self.trace is not None and R.dim():
+                self.trace["R"] = R
             if self.agree and R.dim():
                 R = agree(R, self.W_m[mode].weight, self.W_ag, self.fast_heads)
             if self.latch and i == 0:
-                sl = lscan(*gated(self.W_g(x), u), state[nm + 1] if state else None)
+                zg, l0 = self.W_g(x), state[nm + 1] if state else None
+                sl = lscan(*gated(zg, u), l0)
                 latch = sl[:, -1]
                 o = torch.sigmoid(full(self.W_o(x)))
+                if self.trace is not None:
+                    self.trace.update(u=u, zg=zg, l0=l0, sl=sl, o=o)
                 if self.hash:
                     R = o[..., :1] * R
                 out = out + self.W_l(o[..., -1:] * sl)
@@ -489,6 +506,8 @@ class Lobe(nn.Module):
             out = out + self.W_ar[str(p)](xs.flatten(2))
         if self.seq:
             h, x2 = mixed(h, out, cv, self.ln2.weight, self.ln2.bias)
+            if self.trace is not None:
+                self.trace.update(h1=h, x2=x2)
             out = self.slow_out(x2, fast_raw)[0]
         tail_state = (xin[:, xin.shape[1] - lag :], phi_last, q_last, b_last, a_last)
         if state is None:
@@ -945,11 +964,16 @@ class Lookup(torch.autograd.Function):
     @staticmethod
     def backward(ctx, g):
         (x,) = ctx.saved_tensors
-        x, g = x.flatten(), g.flatten(0, -2)
-        xs, order = x.sort(stable=True)
-        c = F.pad(g[order].double().T.cumsum(1), (1, 0))  # c[:, i]: the first i sorted rows' sum
-        S = c[:, torch.searchsorted(xs, torch.arange(ctx.V, device=x.device), right=True)]  # rows <= v
-        return None, (S - F.pad(S[:, :-1], (1, 0))).T.to(g.dtype)
+        return None, rows_sum(x, g, ctx.V)
+
+
+def rows_sum(x, g, V):
+    """(V, d): each row v the sum of g's rows at the positions where x is v, added in order."""
+    x, g = x.flatten(), g.flatten(0, -2)
+    xs, order = x.sort(stable=True)
+    c = F.pad(g[order].double().T.cumsum(1), (1, 0))  # c[:, i]: the first i sorted rows' sum
+    S = c[:, torch.searchsorted(xs, torch.arange(V, device=x.device), right=True)]  # rows <= v
+    return (S - F.pad(S[:, :-1], (1, 0))).T.to(g.dtype)
 
 
 class Embedding(nn.Embedding):

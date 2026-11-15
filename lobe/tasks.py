@@ -8,7 +8,8 @@
     python -m lobe.tasks maze lobe lstm transformer
 
 A learner is a kind and flags, `lobe-predict+carry`: FLAGS name the layer's options, `carry`
-trains on consecutive chunks with every state kept, `xl256` is Transformer-XL with that cache.
+trains on consecutive chunks with every state kept, `xl256` is Transformer-XL with that cache,
+`identity` and `layerwise` learn with no backward pass (rules.py; without either, backprop).
 """
 
 # ruff: noqa: T201 - the printed lines are the report
@@ -35,6 +36,7 @@ import torch._inductor.config
 import torch.nn.functional as F
 from torch.utils._pytree import tree_flatten, tree_map
 
+from lobe import rules
 from lobe.kernels import ce
 from lobe.layer import Net, cosine, params
 
@@ -91,6 +93,8 @@ FLAGS = {
     "pk128": {"pk": 128},  # (with f16384)
     "int8": {"state_bits": 8},  # F carried in int8 (serving; train in fp32)
     "adamw": {"opt": "adamw"},
+    "identity": {"rule": "identity"},  # no backward pass (rules.py): every block the top readout's error
+    "layerwise": {"rule": "layerwise"},  # no backward pass: every block its own depth's readout's error
     "lookahead": {"lookahead": True},  # text: average five fast steps with their starting weights
     "agree": {"agree": True},
     "seq": {"seq": True},  # the slow code after the memories and latch: a sequential block
@@ -186,23 +190,25 @@ class Muon(torch.optim.Optimizer):
             self.graph.replay()
 
 
-def optimizers(net, lr, rule="muon", wd=0.05):
+def optimizers(net, lr, optim="muon", wd=0.05):
     """AdamW on everything ("adamw"), or Muon on the hidden matrices (2-D, both sides 16 or more,
-    not the byte embedding or head) and AdamW on the rest."""
-    mats = [p for n, p in net.named_parameters() if rule != "adamw" and p.ndim == 2
+    not the byte embedding or head) and AdamW on the rest; parts a rule leaves fixed (`rules.fix`)
+    on neither."""
+    learned = [(n, p) for n, p in net.named_parameters() if p.requires_grad]
+    mats = [p for n, p in learned if optim != "adamw" and p.ndim == 2
             and min(p.shape) >= 16 and not n.startswith(("embed", "head"))]  # fmt: skip
-    rest = [p for p in net.parameters() if all(p is not q for q in mats)]
+    rest = [p for _, p in learned if all(p is not q for q in mats)]
     adam = torch.optim.AdamW(rest, lr, weight_decay=wd, fused=rest[0].is_cuda)
     return [adam] + ([Muon(mats, lr, weight_decay=wd)] if mats else [])
 
 
 # ------------------------------------------------------------------ text
 class Graphed:
-    """A training step's forward and backward replayed as one CUDA graph, so a step costs its GPU
-    time and no launches: the batch is copied into a fixed buffer and the gradients are the
-    graph's (never set to None; each replay writes them afresh)."""
+    """A training step's forward and backward (or a rule's forward and credit) replayed as one CUDA
+    graph, so a step costs its GPU time and no launches: the batch is copied into a fixed buffer and
+    the gradients are the graph's (never set to None; each replay writes them afresh)."""
 
-    def __init__(self, net, x):
+    def __init__(self, net, x, rule="backprop"):
         self.x = x.clone()
         for p in net.parameters():
             p.grad = None
@@ -210,14 +216,14 @@ class Graphed:
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):  # kernels compiled and workspaces sized outside the capture
             for _ in range(2):
-                step(net, self.x, None)
+                step(net, self.x, None, rule)
         torch.cuda.current_stream().wait_stream(side)
         for p in net.parameters():
             p.grad = None
         torch.cuda.empty_cache()  # the warm-up's blocks, or the capture's private pool doubles them
         self.graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self.graph):
-            step(net, self.x, None)
+            step(net, self.x, None, rule)
 
     def __call__(self, x):
         self.x.copy_(x)
@@ -229,8 +235,8 @@ class GraphedCarry(Graphed):
     (zeros start a stream, as an empty state does), read by the captured step and overwritten with
     its new state after the backward."""
 
-    def __init__(self, net, x):  # noqa: PLW0231 - the capture differs from Graphed's
-        self.x = x.clone()
+    def __init__(self, net, x, rule="backprop"):  # noqa: PLW0231 - the capture differs from Graphed's
+        self.x, self.rule = x.clone(), rule
         with torch.no_grad(), amp():
             _, st = net(self.x[:, :-1], [()] * len(net.layers))
         self.st = tree_map(lambda t: torch.zeros_like(t) if isinstance(t, torch.Tensor) else t, st)
@@ -251,7 +257,7 @@ class GraphedCarry(Graphed):
         self.reset()
 
     def run(self, net):
-        new = step(net, self.x, self.st)
+        new = step(net, self.x, self.st, self.rule)
         with torch.no_grad():
             for dst, src in zip(tree_flatten(self.st)[0], tree_flatten(new)[0], strict=True):
                 if isinstance(dst, torch.Tensor):
@@ -263,9 +269,12 @@ class GraphedCarry(Graphed):
                 t.zero_()
 
 
-def step(net, x, states):
-    """Forward and backward on a batch of byte windows; returns the new states."""
+def step(net, x, states, rule="backprop"):
+    """Forward and backward on a batch of byte windows, or a rule's gradients from the forward alone
+    (rules.py); returns the new states."""
     with amp():
+        if rule != "backprop":
+            return rules.step(net, x, states, rule)
         o, new = net(x[:, :-1], states)
         loss = ce(o.flatten(0, 1), x[:, 1:].flatten())
     loss.backward()
@@ -423,11 +432,13 @@ def text(
     v, wv = va[:1_000_001], (w[:1_000_001] if golf else None)  # the curve's, and a documents corpus's reset score
     for name in names:
         kind, kw, carry = variant(name)
-        rule = kw.pop("opt", "muon")
+        optim, rule = kw.pop("opt", "muon"), kw.pop("rule", "backprop")
         lookahead = kw.pop("lookahead", False)
         torch.manual_seed(seed)
         net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
-        opts = optimizers(net, lr, rule, wd)
+        if rule != "backprop":
+            rules.fix(net)
+        opts = optimizers(net, lr, optim, wd)
         weights = list(net.parameters())
         slow = [p.detach().clone() for p in weights] if lookahead else None
         g = torch.Generator(device=DEV).manual_seed(seed)
@@ -446,7 +457,7 @@ def text(
                 i = torch.where(hop, new, i)
             x = tr[(i + chunk * T)[:, None] + torch.arange(T + 1, device=DEV)].long()
             chunk = (chunk + 1) % chunks if held else 0
-            graph = graph or (GraphedCarry if held else Graphed)(net, x)
+            graph = graph or (GraphedCarry if held else Graphed)(net, x, rule)
             if held and start:
                 graph.reset()
             graph(x)
@@ -467,6 +478,9 @@ def text(
                     print(f"  {name}: {per * 1000:.2f} ms a step, projected {per * steps / 60:.1f} min",
                           flush=True)  # fmt: skip
             if s + 1 in EVAL:
+                if rule != "backprop":  # where its credit leaves backprop's, on the batch just learned
+                    with amp():
+                        print(f"  probe at {s + 1}: {rules.probe(net, x, rule)}", flush=True)
                 curve.append((s + 1, contiguous(net, v, window, w=wv) if carry else validate(net, v, window, wv)))
                 if s + 1 > 2000:  # a long run's progress, as it goes
                     print(f"  step {s + 1}: {curve[-1][1]:.3f}, {(time.time() - t0) / 60:.1f} min", flush=True)
@@ -507,8 +521,8 @@ def checkpoint(data, name, lr=2e-3, seed=0, chunks=8, jump=0.0, d=128, batch=64,
 def load(name, data, V, d=128, layers=4, **tag):
     """A learner as `text` saved it, in eval mode."""
     kind, kw, _ = variant(name)
-    kw.pop("opt", None)
-    kw.pop("lookahead", None)
+    for k in ("opt", "lookahead", "rule"):
+        kw.pop(k, None)
     net = Net(kind, V, V, d=d, layers=layers, **kw).to(DEV)
     net.load_state_dict(torch.load(checkpoint(data, name, d=d, layers=layers, **tag), map_location=DEV))
     return net.eval()
@@ -603,33 +617,43 @@ def validate(net, va, T, w=None):
     return per_byte(tot.item(), n * T, w)
 
 
-def contiguous(net, va, T, streams=16, w=None, ttt=0.0):
+def contiguous(net, va, T, streams=16, w=None, ttt=0.0, rule="backprop"):
     """Bits a character on validation read as contiguous streams, every state carried; each
     stream's first input is the last target of the one before, so every byte is scored once. ttt:
     each chunk, once scored, trains the weights a step at that constant rate on the training
-    optimizers (score-first test-time training); the weights are restored after."""
+    optimizers (score-first test-time training), by backprop or a rule's credit from the forward
+    that scored it; the weights are restored after."""
     net.eval()
     per = (len(va) - 1) // streams // T
-    states, tot = [()] * len(net.layers), 0.0
+    states, tot, grads = [()] * len(net.layers), 0.0, None
     at = torch.arange(streams, device=DEV)[:, None] * per * T + torch.arange(T + 1, device=DEV)
     if ttt:
+        if rule != "backprop":
+            rules.fix(net)
         kept, opts = {k: v.clone() for k, v in net.state_dict().items()}, optimizers(net, ttt)
     for j in range(per):
         x = va[at + j * T].long()
-        with torch.set_grad_enabled(bool(ttt)), amp():
-            o, states = net(x[:, :-1], states)
-            loss = F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten(), reduction="sum")
+        with torch.set_grad_enabled(bool(ttt) and rule == "backprop"), amp():
+            if ttt and rule != "backprop":
+                loss, grads, states, _ = rules.credit(net, x, states, rule)
+            else:
+                o, states = net(x[:, :-1], states)
+                loss = F.cross_entropy(o.flatten(0, 1).float(), x[:, 1:].flatten(), reduction="sum")
         tot += loss.detach()
         if ttt:  # the chunk is scored: now learn from it
-            states = learn(net, loss / x[:, 1:].numel(), opts, states)
+            states = learn(net, loss / x[:, 1:].numel(), opts, states, grads)
     if ttt:
         net.load_state_dict(kept)
     return per_byte(tot.item(), streams * per * T, w)
 
 
-def learn(net, loss, opts, states):
-    """A test-time training step on a scored chunk's mean loss; the states carried on, detached."""
-    loss.backward()
+def learn(net, loss, opts, states, grads=None):
+    """A test-time training step on a scored chunk's mean loss, or on a rule's gradients (grads);
+    the states carried on, detached."""
+    if grads is None:
+        loss.backward()
+    else:
+        rules.assign(grads)
     torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
     for opt in opts:
         opt.step()
@@ -706,13 +730,14 @@ def score(name, data, ttt=(0.0,), prefix=None, docs=False, **tag):
     document from a fresh state (`documents`)."""
     _, va, V, w = corpus(data, train=False)
     va, w = (va, w) if prefix is None else (va[: prefix + 1], w[: prefix + 1])
-    net = load(name, data, V, **tag)
+    net, rule = load(name, data, V, **tag), variant(name)[1].get("rule", "backprop")
+    assert not (docs and rule != "backprop" and any(ttt)), "documents: test-time training by a rule is not wired"
     code = sum(len(f.read_bytes()) for f in Path(__file__).parent.glob("*.py"))
     blob, bits, dq = pack(net, 16_000_000 - code)
     net.load_state_dict(dq)
     for r in ttt:
         t0 = time.time()
-        b = documents(net, va, w, ttt=r) if docs else contiguous(net, va, 1024, 32, w, r)
+        b = documents(net, va, w, ttt=r) if docs else contiguous(net, va, 1024, 32, w, r, rule)
         print(f"{data} {name}: packed at {bits} bits, {len(blob) + code:,} bytes; test-time rate {r:g}: "
               f"{'documents' if docs else 'carried'} {b:.4f} bits a byte ({time.time() - t0:.0f} s)", flush=True)  # fmt: skip
 

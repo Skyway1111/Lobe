@@ -1,10 +1,11 @@
 # Benchmarks
 
-Current numbers against other architectures, on the development machine (RTX 5080). Every model is
-at equal parameters and at its best measured learning rate on its own recipe (the Lobe 16 x 1,024
-bytes a step, the others 64 x 256 unless stated), Muon, one seed unless a range is given. The models:
-[architecture.md](architecture.md). Why the numbers are what they are: [successes.md](successes.md),
-[failures.md](failures.md).
+Current numbers against other architectures, on the development machine (RTX 5080). Every model
+below is trained by backprop: the reference a rule with no backward pass is measured against
+([architecture.md](architecture.md), The bar); no rule has run yet ([to-do.md](to-do.md), 1). Every
+model is at equal parameters and at its best measured learning rate on its own recipe (the Lobe 16 x
+1,024 bytes a step, the others 64 x 256 unless stated), Muon, one seed unless a range is given. Why
+the numbers are what they are: [successes.md](successes.md), [failures.md](failures.md).
 
 ## Text
 

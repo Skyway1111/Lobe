@@ -31,6 +31,41 @@ git history.
   all buy less).
 - The lead narrows with size and steps, and no fixed size, rate or teacher has explained it.
 
+## Without a backward pass
+
+Measured before the rules of rules.py, with backprop inside each layer or after training: what they
+start from.
+
+- **Credit without chaining** (each layer learns from the top stream's error alone, a broadcast
+  teacher): costs 0.2 bits on both models. A lower layer's true credit runs through the layers above:
+  the cosine between the top error and the true error at layers 0-2 is 0.16, 0.25 and 0.44. A
+  teacher fitted to supply the missing transformation reaches 0.18, 0.28 and 0.44: it is the upper
+  layers' per-token Jacobian, which no map of activations recovers. Cheap steps on a teacher's
+  credit with randomized exact corrections cannot pay either: each layer's own backward remains
+  (4.44 of 6.50 ms of the step).
+- **A compartment that learns after training with no backward pass** (a gated linear network's
+  form: on the frozen model each byte's logits become z' = z + sum_i v_i B_i over the 64 active
+  units i of the eight memories' codes, B a 256-wide row a unit, moved by the convex loss's gradient
+  of the byte just scored). On 1M carried validation bytes against score-first test-time training
+  by backprop:
+
+  | model | compartment | test-time training |
+  |---|---|---|
+  | 0.9M, 2,500 steps (1.5180) | -0.0068 | -0.0055 |
+  | 0.9M, 10,000 steps (1.4322) | -0.0053 | -0.0062 |
+  | 12.9M, 10,000 steps (1.2528) | -0.0028 | -0.0076 |
+
+  It matches backprop on the small model and fades with steps and size, where backprop's gain
+  grows, at 2.1M values of state a stream. The gain is even across a stream's quarters, so it holds
+  recent context, not the stream; keyed by layer 2's codes alone it keeps most of it at 0.9M
+  (-0.0046 against -0.0053 at one rate), by layer 3's or by one memory's it gains nothing or costs
+  bits; a learned gain on the logits is worth 0.0014 alone. Hypothesis: it is a second fast memory
+  with logits for values, and holds what the model's own memories hold better as they grow; the
+  check is its gain with their reads zeroed.
+- **Dynamics from moments** (observable operators, no temporal backprop): recovers a 4-state hidden
+  Markov source at the true rank and fails off it; on enwik8 4.46-5.43 bits a byte, worse than its
+  own bigram's 3.85. Text's predictive rank outgrows what the moments condition.
+
 ## The layer
 
 Against the layer of the day, 1.801/1.636 unless a baseline is given:
@@ -284,22 +319,12 @@ Fewer bytes to a quality:
 - **The slow compartment written, not descended** (W -= beta (sum_t g_t c_t^T) S^-1, K-FAC's
   input-side factor): on Shakespeare faster off the start (3.54 against Adam's 3.74 at step 50) and
   equal after (2.62 against 2.62 at step 300).
-- **Credit without chaining** (each layer learns from the top stream's error alone, a broadcast
-  teacher): costs 0.2 bits on both models. A lower layer's true credit runs through the layers above:
-  the cosine between the top error and the true error at layers 0-2 is 0.16, 0.25 and 0.44. A
-  teacher fitted to supply the missing transformation reaches 0.18, 0.28 and 0.44: it is the upper
-  layers' per-token Jacobian, which no map of activations recovers. Cheap steps on a teacher's
-  credit with randomized exact corrections cannot pay either: each layer's own backward remains
-  (4.44 of 6.50 ms of the step).
 - **A suffix trained alone** on some steps (the prefix forward only): the suffix step is 5.8 ms
   against 7.7, yet at equal wall time no schedule pays (alternating from step 1,250 1.724/1.529, the
   prefix frozen from 1,250 1.745/1.547, against 1.718/1.524; alternating from the start diverges).
   The prefix is not settled by mid-training. Hypothesis: on a frozen input Muon's fixed-size steps
   add coherently (layer 3's W_e norm 49.7 against 34.9); the check is the suffix's rate halved on
   its own steps.
-- **Dynamics from moments** (observable operators, no temporal backprop): recovers a 4-state hidden
-  Markov source at the true rank and fails off it; on enwik8 4.46-5.43 bits a byte, worse than its
-  own bigram's 3.85. Text's predictive rank outgrows what the moments condition.
 - **Consolidation** (a shared starting F, learned): 1.722/1.530 against 1.723/1.532 at 131k more
   parameters. Zeroing the trained F_0 costs 0.003 reset, front-loaded; it holds too little, and only
   until a stream's own writes replace it.
@@ -358,27 +383,6 @@ Fewer multiply-adds a byte:
   them 1.551/1.373 at equal time against 1.552/1.372, a tie; the candidate's order with its one
   clockable layer clocked 1.546/1.364 against 1.545/1.364. No order leads the flat stack. The loss
   is the earlier clock's: 0.026 at a word's first byte, 0.047-0.057 past its fifth letter.
-
-## After training
-
-- **A compartment that learns after training with no backward pass** (a gated linear network's
-  form: on the frozen model each byte's logits become z' = z + sum_i v_i B_i over the 64 active
-  units i of the eight memories' codes, B a 256-wide row a unit, moved by the convex loss's gradient
-  of the byte just scored). On 1M carried validation bytes against score-first test-time training
-  by backprop:
-
-  | model | compartment | test-time training |
-  |---|---|---|
-  | 0.9M, 2,500 steps (1.5180) | -0.0068 | -0.0055 |
-  | 0.9M, 10,000 steps (1.4322) | -0.0053 | -0.0062 |
-  | 12.9M, 10,000 steps (1.2528) | -0.0028 | -0.0076 |
-
-  It matches backprop on the small model and fades with steps and size, where backprop's gain
-  grows, at 2.1M values of state a stream. The gain is even across a stream's quarters, so it holds
-  recent context, not the stream; keyed by layer 2's codes alone it keeps most of it at 0.9M
-  (-0.0046 against -0.0053 at one rate), by layer 3's or by one memory's it gains nothing or costs
-  bits; a learned gain on the logits is worth 0.0014 alone. Hypothesis: it is a second fast memory with logits for values, and holds what the
-  model's own memories hold better as they grow; the check is its gain with their reads zeroed.
 
 ## Structure
 
